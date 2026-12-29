@@ -68,8 +68,29 @@ BLOCK_PALETTE = [
     "purpur_block", "purpur_pillar", "end_rod", "chorus_plant", "chorus_flower"
 ]
 BLOCK_TO_ID = {name: i for i, name in enumerate(BLOCK_PALETTE)}
-BLOCK_TO_ID["grass"] = BLOCK_TO_ID["short_grass"]
-BLOCK_TO_ID["chain"] = BLOCK_TO_ID["iron_chain"]
+
+ALIASES = {
+    "grass": "short_grass",
+    "short_dry_grass": "short_grass",
+    "tall_dry_grass": "tall_grass",
+    "bush": "short_grass",
+    "firefly_bush": "short_grass",
+    "wildflowers": "pink_petals",
+    "leaf_litter": "moss_carpet",
+    "cactus_flower": "poppy",
+    "open_eyeblossom": "oxeye_daisy",
+    "closed_eyeblossom": "azure_bluet",
+    "pale_oak_log": "birch_log",
+    "pale_oak_leaves": "birch_leaves",
+    "pale_moss_block": "moss_block",
+    "pale_moss_carpet": "moss_carpet",
+    "pale_hanging_moss": "vine",
+    "chain": "iron_chain",
+    "infested_stone": "stone",
+    "infested_deepslate": "deepslate",
+}
+for k, v in ALIASES.items():
+    BLOCK_TO_ID[k] = BLOCK_TO_ID[v]
 
 mc_proc = None
 current_seed = None
@@ -201,6 +222,7 @@ def boot_mc_background(seed: int):
         boot_error = str(e)
     finally:
         is_booting = False
+
 def greedy_mesh_3d(grid: np.ndarray) -> list:
     sx, sy, sz = grid.shape
     visited = np.zeros((sx, sy, sz), dtype=bool)
@@ -209,12 +231,14 @@ def greedy_mesh_3d(grid: np.ndarray) -> list:
     for x in range(sx):
         for y in range(sy):
             for z in range(sz):
-                blk = grid[x, y, z]
+                blk = str(grid[x, y, z])
                 if blk in ("air", "cave_air", "void_air") or visited[x, y, z]:
+                    continue
+                if blk not in BLOCK_TO_ID:
                     continue
 
                 y2 = y
-                while y2 + 1 < sy and not visited[x, y2 + 1, z] and grid[x, y2 + 1, z] == blk:
+                while y2 + 1 < sy and not visited[x, y2 + 1, z] and str(grid[x, y2 + 1, z]) == blk:
                     y2 += 1
 
                 z2 = z
@@ -234,7 +258,7 @@ def greedy_mesh_3d(grid: np.ndarray) -> list:
                         break
 
                 visited[x : x2 + 1, y : y2 + 1, z : z2 + 1] = True
-                blk_idx = BLOCK_TO_ID.get(str(blk), 0)
+                blk_idx = BLOCK_TO_ID[blk]
                 regions.append([blk_idx, int(x), int(y + 1), int(z), int(x2), int(y2 + 1), int(z2)])
 
     return regions
@@ -259,7 +283,7 @@ def split_into_pages(regions: list, max_chars: int = 19000) -> list:
     return pages
 
 def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
-    y_height = 192 if dim == "overworld" else 128
+    y_height = 256 if dim == "overworld" else 128
     base_url = f"http://{BRIDGE_HOST}:{BRIDGE_PORT}/raw"
     try:
         resp = requests.get(base_url, params={"cx": cx, "cz": cz, "dim": dim}, timeout=30)
@@ -346,3 +370,4 @@ def get_chunk(
             threading.Thread(target=build_chunk_worker, args=(key,), daemon=True).start()
 
         return compact_json({"ready": 0, "status": "generating_chunk"})
+
