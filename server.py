@@ -71,7 +71,7 @@ def drain_stdout(proc):
             if line:
                 clean = line.strip()
                 boot_log_lines.append(clean)
-                if len(boot_log_lines) > 40:
+                if len(boot_log_lines) > 50:
                     boot_log_lines.pop(0)
             else:
                 time.sleep(0.1)
@@ -126,7 +126,7 @@ def boot_mc_background(seed: int):
             if line:
                 clean = line.strip()
                 boot_log_lines.append(clean)
-                if len(boot_log_lines) > 40:
+                if len(boot_log_lines) > 50:
                     boot_log_lines.pop(0)
                 if "Done (" in clean and "For help" in clean:
                     boot_error = None
@@ -180,9 +180,14 @@ def greedy_mesh_3d(grid: np.ndarray) -> list:
 
 def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     y_height = 192 if dim == "overworld" else 128
-    url = f"http://{BRIDGE_HOST}:{BRIDGE_PORT}/raw?cx={cx}&cz={cz}&dim={dim}"
-    resp = requests.get(url, timeout=30)
-    resp.raise_for_status()
+    base_url = f"http://{BRIDGE_HOST}:{BRIDGE_PORT}/raw"
+    try:
+        resp = requests.get(base_url, params={"cx": cx, "cz": cz, "dim": dim}, timeout=30)
+        resp.raise_for_status()
+    except Exception as ex:
+        plug_logs = [l for l in boot_log_lines if "ChunkBridge" in l or "ERROR" in l or "Exception" in l]
+        raise RuntimeError(f"Bridge err: {ex} | logs: {' || '.join(plug_logs[-4:])}")
+
     txt = resp.text
     if txt.startswith("ERR:"):
         raise RuntimeError(txt)
@@ -213,7 +218,7 @@ def health():
         "seed": current_seed,
         "error": boot_error,
         "cached_chunks": len(chunk_cache),
-        "log": boot_log_lines[-15:],
+        "log": boot_log_lines[-20:],
     }
 
 @app.get("/chunk")
