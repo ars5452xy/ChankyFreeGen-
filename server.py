@@ -198,22 +198,28 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     dim_cmd = "minecraft:overworld"
     y_start = -64
     y_height = 192
+    bed_y = -64
 
     if dim == "nether":
         dim_cmd = "minecraft:the_nether"
         y_start = 0
         y_height = 128
+        bed_y = 0
     elif dim == "end":
         dim_cmd = "minecraft:the_end"
         y_start = 0
         y_height = 128
+        bed_y = 40
 
     wx = cx * 16 + 8
     wz = cz * 16 + 8
 
     send_mc_cmd(f"execute in {dim_cmd} run forceload add {wx} {wz}")
     time.sleep(0.5)
-    send_mc_cmd(f"execute in {dim_cmd} if block {wx} 64 {wz} air")
+    if dim != "end":
+        send_mc_cmd(f"execute in {dim_cmd} run setblock {wx} {bed_y} {wz} bedrock")
+    else:
+        send_mc_cmd(f"execute in {dim_cmd} if block {wx} 40 {wz} air")
     time.sleep(0.5)
     send_mc_cmd(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
     time.sleep(0.3)
@@ -237,6 +243,8 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
             except Exception as ex:
                 last_err = str(ex)
         if attempt in (5, 12, 20):
+            if dim != "end":
+                send_mc_cmd(f"execute in {dim_cmd} run setblock {wx} {bed_y} {wz} bedrock")
             send_mc_cmd("save-all flush")
         time.sleep(0.3)
 
@@ -246,7 +254,7 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
             for fn in files:
                 if fn.endswith(".mca"):
                     all_mca.append(os.path.join(root, fn))
-        logs_tail = " || ".join(boot_log_lines[-4:])
+        logs_tail = " || ".join(boot_log_lines[-5:])
         raise RuntimeError(f"Chunk {cx},{cz} ({found_path or 'no_mca'}): {last_err} | mca={all_mca} | log={logs_tail}")
 
     grid = np.full((16, y_height, 16), "air", dtype=object)
@@ -317,3 +325,4 @@ def get_chunk(
             threading.Thread(target=build_chunk_worker, args=(key,), daemon=True).start()
 
         return JSONResponse({"ready": 0, "status": "generating_chunk"})
+
