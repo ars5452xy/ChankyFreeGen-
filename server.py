@@ -3,7 +3,6 @@ from fastapi.responses import JSONResponse
 from mcrcon import MCRcon
 import anvil
 import numpy as np
-import requests
 import subprocess
 import threading
 import traceback
@@ -22,44 +21,11 @@ is_booting = False
 boot_error = None
 lock = threading.Lock()
 
-def download_latest_paper(jar_path: str):
-    headers = {"User-Agent": "VanillaChunkAPI/1.0"}
-    v3_base = "https://" + "fill.papermc.io" + "/v3/projects/paper"
-    r = requests.get(v3_base, headers=headers, timeout=20)
-    r.raise_for_status()
-    data = r.json()
-    versions_map = data.get("versions", {})
-    all_vers = []
-    if isinstance(versions_map, dict):
-        for grp_vers in versions_map.values():
-            if isinstance(grp_vers, list):
-                all_vers.extend(grp_vers)
-    elif isinstance(versions_map, list):
-        all_vers = versions_map
-
-    if not all_vers:
-        raise RuntimeError(f"No versions in PaperMC v3 response: {list(data.keys())}")
-
-    ver = sorted(all_vers, key=lambda s: [int(x) if x.isdigit() else 0 for x in str(s).split(".")])[-1]
-    b_resp = requests.get(f"{v3_base}/versions/{ver}/builds/latest", headers=headers, timeout=20)
-    b_resp.raise_for_status()
-    b_data = b_resp.json()
-    dl_url = b_data["downloads"]["server:default"]["url"]
-
-    with requests.get(dl_url, headers=headers, stream=True, timeout=120) as dl:
-        dl.raise_for_status()
-        with open(jar_path + ".tmp", "wb") as f:
-            shutil.copyfileobj(dl.raw, f)
-    os.replace(jar_path + ".tmp", jar_path)
-
 def prepare_mc_files(seed: int):
     os.makedirs(MC_DIR, exist_ok=True)
     jar_path = os.path.join(MC_DIR, "paper.jar")
-
-    if not os.path.exists(jar_path) or os.path.getsize(jar_path) < 1_000_000:
-        if os.path.exists(jar_path):
-            os.remove(jar_path)
-        download_latest_paper(jar_path)
+    if not os.path.exists(jar_path):
+        raise RuntimeError("paper.jar missing in /app/mc")
 
     with open(os.path.join(MC_DIR, "eula.txt"), "w", encoding="utf-8") as f:
         f.write("eula=true\n")
