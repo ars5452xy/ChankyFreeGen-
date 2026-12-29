@@ -15,8 +15,6 @@ app = FastAPI(title="VanillaChunkAPI")
 
 MC_DIR = "/app/mc"
 RCON_PASS = "fcg_secret_rcon"
-API_HOST = "api.papermc.io"
-API_PATH = "/v2/projects/paper"
 
 mc_proc = None
 current_seed = None
@@ -24,24 +22,46 @@ is_booting = False
 boot_error = None
 lock = threading.Lock()
 
+def download_latest_paper(jar_path: str):
+    headers = {"User-Agent": "VanillaChunkAPI/1.0"}
+    v3_base = "https://papermc.io"
+    r = requests.get(v3_base, headers=headers, timeout=20)
+    if r.status_code == 200:
+        data = r.json()
+        versions_map = data.get("versions", {})
+        all_vers = []
+        if isinstance(versions_map, dict):
+            for grp_vers in versions_map.values():
+                if isinstance(grp_vers, list):
+                    all_vers.extend(grp_vers)
+        elif isinstance(versions_map, list):
+            all_vers = versions_map
+
+        if all_vers:
+            ver = all_vers[0] if "." in str(all_vers[0]) else all_vers[-1]
+            # Берём самую свежую версию по сортировке
+            ver = sorted(all_vers, key=lambda s: [int(x) if x.isdigit() else 0 for x in str(s).split(".")])[-1]
+            b_resp = requests.get(f"{v3_base}/versions/{ver}/builds/latest", headers=headers, timeout=20)
+            if b_resp.status_code == 200:
+                b_data = b_resp.json()
+                dl_url = b_data["downloads"]["server:default"]["url"]
+                with requests.get(dl_url, headers=headers, stream=True, timeout=120) as dl:
+                    dl.raise_for_status()
+                    with open(jar_path + ".tmp", "wb") as f:
+                        shutil.copyfileobj(dl.raw, f)
+                os.replace(jar_path + ".tmp", jar_path)
+                return
+
+    raise RuntimeError("Failed to resolve latest PaperMC download URL from API v3")
+
 def prepare_mc_files(seed: int):
     os.makedirs(MC_DIR, exist_ok=True)
     jar_path = os.path.join(MC_DIR, "paper.jar")
 
-    if not os.path.exists(jar_path):
-        base = f"https://{API_HOST}{API_PATH}"
-        proj = requests.get(base, timeout=20).json()
-        ver = proj["versions"][-1]
-        builds = requests.get(f"{base}/versions/{ver}/builds", timeout=20).json()
-        last_b = builds["builds"][-1]
-        b_num = last_b["build"]
-        jar_name = last_b["downloads"]["application"]["name"]
-        dl_url = f"{base}/versions/{ver}/builds/{b_num}/downloads/{jar_name}"
-        with requests.get(dl_url, stream=True, timeout=120) as r:
-            r.raise_for_status()
-            with open(jar_path + ".tmp", "wb") as f:
-                shutil.copyfileobj(r.raw, f)
-        os.replace(jar_path + ".tmp", jar_path)
+    if not os.path.exists(jar_path) or os.path.getsize(jar_path) < 1_000_000:
+        if os.path.exists(jar_path):
+            os.remove(jar_path)
+        download_latest_paper(jar_path)
 
     with open(os.path.join(MC_DIR, "eula.txt"), "w", encoding="utf-8") as f:
         f.write("eula=true\n")
