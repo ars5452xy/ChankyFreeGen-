@@ -24,35 +24,33 @@ lock = threading.Lock()
 
 def download_latest_paper(jar_path: str):
     headers = {"User-Agent": "VanillaChunkAPI/1.0"}
-    v3_base = "https://papermc.io"
+    v3_base = "https://" + "fill.papermc.io" + "/v3/projects/paper"
     r = requests.get(v3_base, headers=headers, timeout=20)
-    if r.status_code == 200:
-        data = r.json()
-        versions_map = data.get("versions", {})
-        all_vers = []
-        if isinstance(versions_map, dict):
-            for grp_vers in versions_map.values():
-                if isinstance(grp_vers, list):
-                    all_vers.extend(grp_vers)
-        elif isinstance(versions_map, list):
-            all_vers = versions_map
+    r.raise_for_status()
+    data = r.json()
+    versions_map = data.get("versions", {})
+    all_vers = []
+    if isinstance(versions_map, dict):
+        for grp_vers in versions_map.values():
+            if isinstance(grp_vers, list):
+                all_vers.extend(grp_vers)
+    elif isinstance(versions_map, list):
+        all_vers = versions_map
 
-        if all_vers:
-            ver = all_vers[0] if "." in str(all_vers[0]) else all_vers[-1]
-            # Берём самую свежую версию по сортировке
-            ver = sorted(all_vers, key=lambda s: [int(x) if x.isdigit() else 0 for x in str(s).split(".")])[-1]
-            b_resp = requests.get(f"{v3_base}/versions/{ver}/builds/latest", headers=headers, timeout=20)
-            if b_resp.status_code == 200:
-                b_data = b_resp.json()
-                dl_url = b_data["downloads"]["server:default"]["url"]
-                with requests.get(dl_url, headers=headers, stream=True, timeout=120) as dl:
-                    dl.raise_for_status()
-                    with open(jar_path + ".tmp", "wb") as f:
-                        shutil.copyfileobj(dl.raw, f)
-                os.replace(jar_path + ".tmp", jar_path)
-                return
+    if not all_vers:
+        raise RuntimeError(f"No versions in PaperMC v3 response: {list(data.keys())}")
 
-    raise RuntimeError("Failed to resolve latest PaperMC download URL from API v3")
+    ver = sorted(all_vers, key=lambda s: [int(x) if x.isdigit() else 0 for x in str(s).split(".")])[-1]
+    b_resp = requests.get(f"{v3_base}/versions/{ver}/builds/latest", headers=headers, timeout=20)
+    b_resp.raise_for_status()
+    b_data = b_resp.json()
+    dl_url = b_data["downloads"]["server:default"]["url"]
+
+    with requests.get(dl_url, headers=headers, stream=True, timeout=120) as dl:
+        dl.raise_for_status()
+        with open(jar_path + ".tmp", "wb") as f:
+            shutil.copyfileobj(dl.raw, f)
+    os.replace(jar_path + ".tmp", jar_path)
 
 def prepare_mc_files(seed: int):
     os.makedirs(MC_DIR, exist_ok=True)
