@@ -200,10 +200,9 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     wz = cz * 16
 
     send_mc_cmd(f"execute in {dim_cmd} run forceload add {wx} {wz}")
-    time.sleep(0.4)
+    time.sleep(1.5)
     send_mc_cmd("save-all flush")
-    time.sleep(0.4)
-    send_mc_cmd(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
+    time.sleep(1.0)
 
     rx = cx >> 5
     rz = cz >> 5
@@ -211,7 +210,7 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
 
     chunk = None
     last_err = "file_not_found"
-    for _ in range(40):
+    for attempt in range(30):
         if os.path.exists(mca_path):
             try:
                 region = anvil.Region.from_file(mca_path)
@@ -219,7 +218,11 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
                 break
             except Exception as ex:
                 last_err = str(ex)
-        time.sleep(0.2)
+        if attempt in (5, 12, 20):
+            send_mc_cmd("save-all flush")
+        time.sleep(0.3)
+
+    send_mc_cmd(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
 
     if chunk is None:
         raise RuntimeError(f"Chunk {cx},{cz} read failed ({mca_path}): {last_err}")
