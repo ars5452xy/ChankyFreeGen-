@@ -22,42 +22,47 @@ is_booting = False
 boot_error = None
 lock = threading.Lock()
 
-def rcon_exec(cmd: str, timeout: float = 5.0) -> str:
-    def send_pkt(sock, req_id, pkt_type, payload):
-        data = payload.encode("utf-8") + b"\x00\x00"
-        sock.sendall(struct.pack("<ii", req_id, pkt_type) + data)
-        # prepend length
-    with socket.create_connection(("127.0.0.1", 25575), timeout=timeout) as s:
-        s.settimeout(timeout)
-        def write_packet(req_id: int, p_type: int, text: str):
-            body = struct.pack("<ii", req_id, p_type) + text.encode("utf-8") + b"\x00\x00"
-            s.sendall(struct.pack("<i", len(body)) + body)
+def rcon_exec(cmd: str, timeout: float = 8.0, retries: int = 6) -> str:
+    last_ex = None
+    for attempt in range(retries):
+        try:
+            with socket.create_connection(("127.0.0.1", 25575), timeout=timeout) as s:
+                s.settimeout(timeout)
 
-        def read_packet():
-            raw_len = b""
-            while len(raw_len) < 4:
-                chunk = s.recv(4 - len(raw_len))
-                if not chunk:
-                    raise ConnectionError("RCON closed")
-                raw_len += chunk
-            pkt_len = struct.unpack("<i", raw_len)[0]
-            buf = b""
-            while len(buf) < pkt_len:
-                chunk = s.recv(pkt_len - len(buf))
-                if not chunk:
-                    raise ConnectionError("RCON closed")
-                buf += chunk
-            req_id, p_type = struct.unpack("<ii", buf[:8])
-            return req_id, p_type, buf[8:-2].decode("utf-8", errors="ignore")
+                def write_packet(req_id: int, p_type: int, text: str):
+                    body = struct.pack("<ii", req_id, p_type) + text.encode("utf-8") + b"\x00\x00"
+                    s.sendall(struct.pack("<i", len(body)) + body)
 
-        write_packet(1, 3, RCON_PASS)
-        rid, _, _ = read_packet()
-        if rid == -1:
-            raise PermissionError("RCON auth failed")
+                def read_packet():
+                    raw_len = b""
+                    while len(raw_len) < 4:
+                        chunk = s.recv(4 - len(raw_len))
+                        if not chunk:
+                            raise ConnectionError("RCON closed")
+                        raw_len += chunk
+                    pkt_len = struct.unpack("<i", raw_len)[0]
+                    buf = b""
+                    while len(buf) < pkt_len:
+                        chunk = s.recv(pkt_len - len(buf))
+                        if not chunk:
+                            raise ConnectionError("RCON closed")
+                        buf += chunk
+                    req_id, p_type = struct.unpack("<ii", buf[:8])
+                    return req_id, p_type, buf[8:-2].decode("utf-8", errors="ignore")
 
-        write_packet(2, 2, cmd)
-        _, _, out = read_packet()
-        return out
+                write_packet(1, 3, RCON_PASS)
+                rid, _, _ = read_packet()
+                if rid == -1:
+                    raise PermissionError("RCON auth failed")
+
+                write_packet(2, 2, cmd)
+                _, _, out = read_packet()
+                return out
+        except Exception as ex:
+            last_ex = ex
+            if attempt + 1 < retries:
+                time.sleep(0.5)
+    raise last_ex
 
 def prepare_mc_files(seed: int):
     os.makedirs(MC_DIR, exist_ok=True)
@@ -70,7 +75,9 @@ def prepare_mc_files(seed: int):
 
     props = (
         "server-port=25565\n"
+        "server-ip=127.0.0.1\n"
         "enable-rcon=true\n"
+        "rcon.ip=127.0.0.1\n"
         "rcon.port=25575\n"
         f"rcon.password={RCON_PASS}\n"
         f"level-seed={seed}\n"
@@ -91,7 +98,7 @@ def stop_mc():
     global mc_proc
     if mc_proc is not None and mc_proc.poll() is None:
         try:
-            rcon_exec("stop", timeout=5.0)
+            rcon_exec("stop", timeout=5.0, retries=2)
             mc_proc.wait(timeout=15)
         except Exception:
             mc_proc.kill()
@@ -134,8 +141,9 @@ def boot_mc_background(seed: int):
                 boot_error = f"Java exit {mc_proc.returncode}: {err_txt}"
                 return
             try:
-                res = rcon_exec("list", timeout=2.0)
+                res = rcon_exec("list", timeout=2.0, retries=1)
                 if "players" in res.lower():
+                    time.sleep(2.0)
                     boot_error = None
                     return
             except Exception:
