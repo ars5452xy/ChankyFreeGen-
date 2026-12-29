@@ -142,6 +142,7 @@ def boot_mc_background(seed: int):
         boot_error = str(e)
     finally:
         is_booting = False
+
 def greedy_mesh_3d(grid: np.ndarray) -> list:
     sx, sy, sz = grid.shape
     visited = np.zeros((sx, sy, sz), dtype=bool)
@@ -226,15 +227,16 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
         y_start = 0
         y_height = 128
 
-    wx = cx * 16
-    wz = cz * 16
+    wx = cx * 16 + 8
+    wz = cz * 16 + 8
 
+    send_mc_cmd(f"execute in {dim_cmd} if block {wx} 64 {wz} air")
+    time.sleep(0.4)
     send_mc_cmd(f"execute in {dim_cmd} run forceload add {wx} {wz}")
-    time.sleep(1.5)
-    send_mc_cmd(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
-    time.sleep(0.3)
+    time.sleep(0.6)
     send_mc_cmd("save-all flush")
     time.sleep(0.8)
+    send_mc_cmd(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
 
     rx = cx >> 5
     rz = cz >> 5
@@ -252,7 +254,8 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
                 break
             except Exception as ex:
                 last_err = str(ex)
-        if attempt in (5, 12, 20):
+        if attempt in (4, 10, 18):
+            send_mc_cmd(f"execute in {dim_cmd} if block {wx} 64 {wz} air")
             send_mc_cmd("save-all flush")
         time.sleep(0.3)
 
