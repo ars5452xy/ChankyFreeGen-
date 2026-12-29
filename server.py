@@ -1,93 +1,3 @@
-package fcg;
-
-import com.sun.net.httpserver.HttpServer;
-import org.bukkit.Bukkit;
-import org.bukkit.Chunk;
-import org.bukkit.World;
-import org.bukkit.plugin.java.JavaPlugin;
-
-import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.concurrent.Callable;
-
-public class ChunkBridge extends JavaPlugin {
-    private HttpServer server;
-
-    @Override
-    public void onEnable() {
-        try {
-            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 8081), 0);
-            server.createContext("/raw", exchange -> {
-                try {
-                    Map<String, String> params = parseQuery(exchange.getRequestURI().getQuery());
-                    int cx = Integer.parseInt(params.getOrDefault("cx", "0"));
-                    int cz = Integer.parseInt(params.getOrDefault("cz", "0"));
-                    String dim = params.getOrDefault("dim", "overworld");
-
-                    String worldName = "world";
-                    if ("nether".equals(dim)) worldName = "world_nether";
-                    else if ("end".equals(dim)) worldName = "world_the_end";
-
-                    final String targetWorld = worldName;
-                    final int yStart = "overworld".equals(dim) ? -64 : 0;
-                    final int yHeight = "overworld".equals(dim) ? 192 : 128;
-
-                    String rawBlocks = Bukkit.getScheduler().callSyncMethod(this, (Callable<String>) () -> {
-                        World w = Bukkit.getWorld(targetWorld);
-                        if (w == null) return "ERR:world_null";
-                        Chunk chunk = w.getChunkAt(cx, cz);
-                        StringBuilder sb = new StringBuilder(16 * yHeight * 16 * 12);
-                        for (int x = 0; x < 16; x++) {
-                            for (int dy = 0; dy < yHeight; dy++) {
-                                int wy = yStart + dy;
-                                for (int z = 0; z < 16; z++) {
-                                    String id = chunk.getBlock(x, wy, z).getType().getKey().getKey();
-                                    sb.append(id).append('\n');
-                                }
-                            }
-                        }
-                        return sb.toString();
-                    }).get();
-
-                    byte[] bytes = rawBlocks.getBytes(StandardCharsets.UTF_8);
-                    exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
-                    exchange.sendResponseHeaders(200, bytes.length);
-                    try (OutputStream os = exchange.getResponseBody()) {
-                        os.write(bytes);
-                    }
-                } catch (Exception e) {
-                    byte[] err = ("ERR:" + e.getMessage()).getBytes(StandardCharsets.UTF_8);
-                    exchange.sendResponseHeaders(500, err.length);
-                    try (OutputStream os = exchange.getResponseBody()) {
-                        os.write(err);
-                    }
-                }
-            });
-            server.start();
-            getLogger().info("ChunkBridge HTTP listener started on 127.0.0.1:8081");
-        } catch (Exception e) {
-            getLogger().severe("Failed to start ChunkBridge: " + e.getMessage());
-        }
-    }
-
-    @Override
-    public void onDisable() {
-        if (server != null) server.stop(0);
-    }
-
-    private Map<String, String> parseQuery(String q) {
-        Map<String, String> map = new HashMap<>();
-        if (q == null) return map;
-        for (String pair : q.split("&")) {
-            String[] kv = pair.split("=", 2);
-            if (kv.length == 2) map.put(kv[0], kv[1]);
-        }
-        return map;
-    }
-}
 from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 import numpy as np
@@ -101,6 +11,8 @@ import os
 app = FastAPI(title="VanillaChunkAPI")
 
 MC_DIR = "/app/mc"
+BRIDGE_HOST = "127.0.0.1"
+BRIDGE_PORT = 8081
 
 mc_proc = None
 current_seed = None
@@ -268,7 +180,8 @@ def greedy_mesh_3d(grid: np.ndarray) -> list:
 
 def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     y_height = 192 if dim == "overworld" else 128
-    resp = requests.get(f"http://127.0.0{cx}&cz={cz}&dim={dim}", timeout=30)
+    url = f"http://{BRIDGE_HOST}:{BRIDGE_PORT}/raw?cx={cx}&cz={cz}&dim={dim}"
+    resp = requests.get(url, timeout=30)
     resp.raise_for_status()
     txt = resp.text
     if txt.startswith("ERR:"):
