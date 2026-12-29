@@ -89,11 +89,12 @@ def boot_mc_background(seed: int):
 
         prepare_mc_files(seed)
 
+        log_file = open(os.path.join(MC_DIR, "latest_boot.log"), "w", encoding="utf-8")
         mc_proc = subprocess.Popen(
             [
                 "java",
-                "-Xms520M",
-                "-Xmx750M",
+                "-Xms900M",
+                "-Xmx1400M",
                 "-XX:+UseG1GC",
                 "-XX:MaxGCPauseMillis=50",
                 "-jar",
@@ -101,17 +102,21 @@ def boot_mc_background(seed: int):
                 "--nogui",
             ],
             cwd=MC_DIR,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=log_file,
         )
 
         for _ in range(180):
+            if mc_proc.poll() is not None:
+                with open(os.path.join(MC_DIR, "latest_boot.log"), "r", encoding="utf-8", errors="ignore") as f:
+                    err_txt = f.read()[-300:]
+                boot_error = f"Java exit {mc_proc.returncode}: {err_txt}"
+                return
             try:
                 with MCRcon("127.0.0.1", RCON_PASS, port=25575) as mcr:
                     res = mcr.command("list")
                     if "players" in res.lower():
                         boot_error = None
-                        is_booting = False
                         return
             except Exception:
                 time.sleep(0.5)
@@ -220,7 +225,12 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
 
 @app.get("/")
 def health():
-    return {"status": "ok", "booting": is_booting, "seed": current_seed, "error": boot_error}
+    tail = ""
+    lp = os.path.join(MC_DIR, "latest_boot.log")
+    if os.path.exists(lp):
+        with open(lp, "r", encoding="utf-8", errors="ignore") as f:
+            tail = f.read()[-1500:]
+    return {"status": "ok", "booting": is_booting, "seed": current_seed, "error": boot_error, "log": tail}
 
 @app.get("/chunk")
 def get_chunk(
@@ -229,14 +239,18 @@ def get_chunk(
     seed: int = Query(12345),
     dim: str = Query("overworld"),
 ):
-    global is_booting
+    global is_booting, boot_error
     with lock:
         ready = (mc_proc is not None and mc_proc.poll() is None and current_seed == seed and not is_booting)
         if not ready:
+            if boot_error and not is_booting:
+                err_msg = boot_error
+                boot_error = None
+                return JSONResponse({"ready": -1, "status": "error", "error": err_msg})
             if not is_booting:
                 is_booting = True
                 threading.Thread(target=boot_mc_background, args=(seed,), daemon=True).start()
-            return JSONResponse({"ready": 0, "status": "warming_up", "error": boot_error})
+            return JSONResponse({"ready": 0, "status": "warming_up"})
 
         try:
             regions = fetch_vanilla_chunk(cx, cz, seed, dim)
