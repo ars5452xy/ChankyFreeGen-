@@ -47,6 +47,7 @@ def prepare_mc_files(seed: int):
         "online-mode=false\n"
         "spawn-protection=0\n"
         "allow-nether=true\n"
+        "pause-when-empty-seconds=-1\n"
     )
     with open(os.path.join(MC_DIR, "server.properties"), "w", encoding="utf-8") as f:
         f.write(props)
@@ -141,7 +142,6 @@ def boot_mc_background(seed: int):
         boot_error = str(e)
     finally:
         is_booting = False
-
 def greedy_mesh_3d(grid: np.ndarray) -> list:
     sx, sy, sz = grid.shape
     visited = np.zeros((sx, sy, sz), dtype=bool)
@@ -179,20 +179,50 @@ def greedy_mesh_3d(grid: np.ndarray) -> list:
 
     return regions
 
+def find_mca_file(dim: str, rx: int, rz: int) -> str:
+    target_name = f"r.{rx}.{rz}.mca"
+    candidates = [
+        os.path.join(MC_DIR, "world", "region", target_name),
+        os.path.join(MC_DIR, "world", "dimensions", "minecraft", "overworld", "region", target_name),
+    ]
+    if dim == "nether":
+        candidates = [
+            os.path.join(MC_DIR, "world_nether", "DIM-1", "region", target_name),
+            os.path.join(MC_DIR, "world", "DIM-1", "region", target_name),
+            os.path.join(MC_DIR, "world", "dimensions", "minecraft", "the_nether", "region", target_name),
+        ]
+    elif dim == "end":
+        candidates = [
+            os.path.join(MC_DIR, "world_the_end", "DIM1", "region", target_name),
+            os.path.join(MC_DIR, "world", "DIM1", "region", target_name),
+            os.path.join(MC_DIR, "world", "dimensions", "minecraft", "the_end", "region", target_name),
+        ]
+
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+
+    for root, _, files in os.walk(MC_DIR):
+        if target_name in files:
+            if dim == "nether" and ("nether" in root or "DIM-1" in root):
+                return os.path.join(root, target_name)
+            if dim == "end" and ("end" in root or "DIM1" in root):
+                return os.path.join(root, target_name)
+            if dim == "overworld" and "DIM" not in root and "nether" not in root and "end" not in root:
+                return os.path.join(root, target_name)
+    return ""
+
 def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     dim_cmd = "minecraft:overworld"
-    region_dir = os.path.join(MC_DIR, "world", "region")
     y_start = -64
     y_height = 192
 
     if dim == "nether":
         dim_cmd = "minecraft:the_nether"
-        region_dir = os.path.join(MC_DIR, "world_nether", "DIM-1", "region")
         y_start = 0
         y_height = 128
     elif dim == "end":
         dim_cmd = "minecraft:the_end"
-        region_dir = os.path.join(MC_DIR, "world_the_end", "DIM1", "region")
         y_start = 0
         y_height = 128
 
@@ -201,17 +231,21 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
 
     send_mc_cmd(f"execute in {dim_cmd} run forceload add {wx} {wz}")
     time.sleep(1.5)
+    send_mc_cmd(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
+    time.sleep(0.3)
     send_mc_cmd("save-all flush")
-    time.sleep(1.0)
+    time.sleep(0.8)
 
     rx = cx >> 5
     rz = cz >> 5
-    mca_path = os.path.join(region_dir, f"r.{rx}.{rz}.mca")
 
     chunk = None
     last_err = "file_not_found"
+    found_path = ""
     for attempt in range(30):
-        if os.path.exists(mca_path):
+        mca_path = find_mca_file(dim, rx, rz)
+        if mca_path:
+            found_path = mca_path
             try:
                 region = anvil.Region.from_file(mca_path)
                 chunk = anvil.Chunk.from_region(region, cx & 31, cz & 31)
@@ -222,10 +256,13 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
             send_mc_cmd("save-all flush")
         time.sleep(0.3)
 
-    send_mc_cmd(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
-
     if chunk is None:
-        raise RuntimeError(f"Chunk {cx},{cz} read failed ({mca_path}): {last_err}")
+        all_mca = []
+        for root, _, files in os.walk(MC_DIR):
+            for fn in files:
+                if fn.endswith(".mca"):
+                    all_mca.append(os.path.join(root, fn))
+        raise RuntimeError(f"Chunk {cx},{cz} failed ({found_path or 'no_mca'}): {last_err} | mca={all_mca[:4]}")
 
     grid = np.full((16, y_height, 16), "air", dtype=object)
     for x in range(16):
