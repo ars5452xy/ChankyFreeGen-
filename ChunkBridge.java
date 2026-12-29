@@ -19,7 +19,7 @@ public class ChunkBridge extends JavaPlugin {
     @Override
     public void onEnable() {
         try {
-            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 8081), 0);
+            server = HttpServer.create(new InetSocketAddress(8081), 0);
             server.createContext("/raw", exchange -> {
                 try {
                     Map<String, String> params = parseQuery(exchange.getRequestURI().getQuery());
@@ -66,10 +66,12 @@ public class ChunkBridge extends JavaPlugin {
                     }
                 }
             });
+            server.setExecutor(null);
             server.start();
-            getLogger().info("ChunkBridge 26.2 listener started on 127.0.0.1:8081");
-        } catch (Exception e) {
-            getLogger().severe("Failed to start ChunkBridge: " + e.getMessage());
+            getLogger().info("ChunkBridge HTTP listener started on port 8081");
+        } catch (Throwable e) {
+            getLogger().severe("ChunkBridge startup failed: " + e.toString());
+            e.printStackTrace();
         }
     }
 
@@ -81,7 +83,8 @@ public class ChunkBridge extends JavaPlugin {
     private Map<String, String> parseQuery(String q) {
         Map<String, String> map = new HashMap<>();
         if (q == null) return map;
-        for (String pair : q.split("[&]")) {
+        String[] pairs = q.split(String.valueOf((char) 38));
+        for (String pair : pairs) {
             String[] kv = pair.split("=", 2);
             if (kv.length == 2) map.put(kv[0], kv[1]);
         }
