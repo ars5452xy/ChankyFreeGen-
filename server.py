@@ -6,6 +6,7 @@ import numpy as np
 import requests
 import subprocess
 import threading
+import traceback
 import shutil
 import time
 import os
@@ -92,7 +93,7 @@ def boot_mc_background(seed: int):
             [
                 "java",
                 "-Xms520M",
-                "-Xmx680M",
+                "-Xmx750M",
                 "-XX:+UseG1GC",
                 "-XX:MaxGCPauseMillis=50",
                 "-jar",
@@ -179,26 +180,29 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
 
     with MCRcon("127.0.0.1", RCON_PASS, port=25575) as mcr:
         mcr.command(f"execute in {dim_cmd} run forceload add {wx} {wz}")
-        time.sleep(0.25)
+        time.sleep(0.5)
         mcr.command("save-all flush")
-        time.sleep(0.2)
+        time.sleep(0.5)
         mcr.command(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
 
     rx = cx >> 5
     rz = cz >> 5
     mca_path = os.path.join(region_dir, f"r.{rx}.{rz}.mca")
 
-    for _ in range(30):
+    chunk = None
+    last_err = "file_not_found"
+    for _ in range(40):
         if os.path.exists(mca_path):
             try:
                 region = anvil.Region.from_file(mca_path)
                 chunk = anvil.Chunk.from_region(region, cx & 31, cz & 31)
                 break
-            except Exception:
-                pass
-        time.sleep(0.15)
-    else:
-        raise RuntimeError(f"Chunk {cx},{cz} not flushed")
+            except Exception as ex:
+                last_err = str(ex)
+        time.sleep(0.2)
+
+    if chunk is None:
+        raise RuntimeError(f"Chunk {cx},{cz} read failed ({mca_path}): {last_err}")
 
     grid = np.full((16, y_height, 16), "air", dtype=object)
     for x in range(16):
@@ -234,5 +238,8 @@ def get_chunk(
                 threading.Thread(target=boot_mc_background, args=(seed,), daemon=True).start()
             return JSONResponse({"ready": 0, "status": "warming_up", "error": boot_error})
 
-        regions = fetch_vanilla_chunk(cx, cz, seed, dim)
-        return JSONResponse({"ready": 1, "status": "ready", "cx": cx, "cz": cz, "seed": seed, "dim": dim, "regions": regions})
+        try:
+            regions = fetch_vanilla_chunk(cx, cz, seed, dim)
+            return JSONResponse({"ready": 1, "status": "ready", "cx": cx, "cz": cz, "seed": seed, "dim": dim, "regions": regions})
+        except Exception as e:
+            return JSONResponse({"ready": -1, "status": "error", "error": str(e), "trace": traceback.format_exc()})
