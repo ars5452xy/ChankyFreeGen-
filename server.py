@@ -1,0 +1,237 @@
+from fastapi import FastAPI, Query
+from fastapi.responses import JSONResponse
+from mcrcon import MCRcon
+import anvil
+import numpy as np
+import requests
+import subprocess
+import threading
+import shutil
+import time
+import os
+
+app = FastAPI(title="VanillaChunkAPI")
+
+MC_DIR = "/app/mc"
+RCON_PASS = "fcg_secret_rcon"
+API_HOST = "api.papermc.io"
+API_PATH = "/v2/projects/paper"
+
+mc_proc = None
+current_seed = None
+lock = threading.Lock()
+
+def prepare_mc_files(seed: int):
+    os.makedirs(MC_DIR, exist_ok=True)
+    jar_path = os.path.join(MC_DIR, "paper.jar")
+
+    if not os.path.exists(jar_path):
+        base = f"https://{API_HOST}{API_PATH}"
+        proj = requests.get(base, timeout=15).json()
+        ver = proj["versions"][-1]
+        builds = requests.get(f"{base}/versions/{ver}/builds", timeout=15).json()
+        last_b = builds["builds"][-1]
+        b_num = last_b["build"]
+        jar_name = last_b["downloads"]["application"]["name"]
+        dl_url = f"{base}/versions/{ver}/builds/{b_num}/downloads/{jar_name}"
+        with requests.get(dl_url, stream=True, timeout=60) as r:
+            r.raise_for_status()
+            with open(jar_path, "wb") as f:
+                shutil.copyfileobj(r.raw, f)
+
+    with open(os.path.join(MC_DIR, "eula.txt"), "w", encoding="utf-8") as f:
+        f.write("eula=true\n")
+
+    props = (
+        "server-port=25565\n"
+        "enable-rcon=true\n"
+        "rcon.port=25575\n"
+        f"rcon.password={RCON_PASS}\n"
+        f"level-seed={seed}\n"
+        "view-distance=2\n"
+        "simulation-distance=2\n"
+        "max-players=1\n"
+        "online-mode=false\n"
+        "spawn-protection=0\n"
+        "allow-nether=true\n"
+    )
+    with open(os.path.join(MC_DIR, "server.properties"), "w", encoding="utf-8") as f:
+        f.write(props)
+
+    with open(os.path.join(MC_DIR, "bukkit.yml"), "w", encoding="utf-8") as f:
+        f.write("settings:\n  allow-end: true\n")
+
+def stop_mc():
+    global mc_proc
+    if mc_proc is not None and mc_proc.poll() is None:
+        try:
+            with MCRcon("127.0.0.1", RCON_PASS, port=25575) as mcr:
+                mcr.command("stop")
+            mc_proc.wait(timeout=15)
+        except Exception:
+            mc_proc.kill()
+    mc_proc = None
+
+def ensure_mc_running(seed: int):
+    global mc_proc, current_seed
+    if mc_proc is not None and mc_proc.poll() is None and current_seed == seed:
+        return
+
+    stop_mc()
+
+    if current_seed != seed:
+        for folder in ("world", "world_nether", "world_the_end"):
+            p = os.path.join(MC_DIR, folder)
+            if os.path.exists(p):
+                shutil.rmtree(p, ignore_errors=True)
+        current_seed = seed
+
+    prepare_mc_files(seed)
+
+    mc_proc = subprocess.Popen(
+        [
+            "java",
+            "-Xms520M",
+            "-Xmx680M",
+            "-XX:+UseG1GC",
+            "-XX:MaxGCPauseMillis=50",
+            "-jar",
+            "paper.jar",
+            "--nogui",
+        ],
+        cwd=MC_DIR,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    for _ in range(120):
+        try:
+            with MCRcon("127.0.0.1", RCON_PASS, port=25575) as mcr:
+                res = mcr.command("list")
+                if "players" in res.lower():
+                    return
+        except Exception:
+            time.sleep(0.5)
+    raise RuntimeError("Vanilla Minecraft server startup timeout")
+
+def greedy_mesh_3d(grid: np.ndarray) -> list:
+    sx, sy, sz = grid.shape
+    visited = np.zeros((sx, sy, sz), dtype=bool)
+    regions = []
+
+    for x in range(sx):
+        for y in range(sy):
+            for z in range(sz):
+                blk = grid[x, y, z]
+                if blk in ("air", "cave_air", "void_air") or visited[x, y, z]:
+                    continue
+
+                y2 = y
+                while y2 + 1 < sy and not visited[x, y2 + 1, z] and grid[x, y2 + 1, z] == blk:
+                    y2 += 1
+
+                z2 = z
+                while z2 + 1 < sz:
+                    if np.all(~visited[x, y : y2 + 1, z2 + 1]) and np.all(grid[x, y : y2 + 1, z2 + 1] == blk):
+                        z2 += 1
+                    else:
+                        break
+
+                x2 = x
+                while x2 + 1 < sx:
+                    if np.all(~visited[x2 + 1, y : y2 + 1, z : z2 + 1]) and np.all(
+                        grid[x2 + 1, y : y2 + 1, z : z2 + 1] == blk
+                    ):
+                        x2 += 1
+                    else:
+                        break
+
+                visited[x : x2 + 1, y : y2 + 1, z : z2 + 1] = True
+                regions.append([str(blk), int(x), int(y + 1), int(z), int(x2), int(y2 + 1), int(z2)])
+
+    return regions
+
+def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
+    ensure_mc_running(seed)
+
+    dim_cmd = "minecraft:overworld"
+    region_dir = os.path.join(MC_DIR, "world", "region")
+    y_start = -64
+    y_height = 192
+
+    if dim == "nether":
+        dim_cmd = "minecraft:the_nether"
+        region_dir = os.path.join(MC_DIR, "world_nether", "DIM-1", "region")
+        y_start = 0
+        y_height = 128
+    elif dim == "end":
+        dim_cmd = "minecraft:the_end"
+        region_dir = os.path.join(MC_DIR, "world_the_end", "DIM1", "region")
+        y_start = 0
+        y_height = 128
+
+    wx = cx * 16
+    wz = cz * 16
+
+    with MCRcon("127.0.0.1", RCON_PASS, port=25575) as mcr:
+        mcr.command(f"execute in {dim_cmd} run forceload add {wx} {wz}")
+        time.sleep(0.3)
+        mcr.command("save-all flush")
+        time.sleep(0.25)
+        mcr.command(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
+
+    rx = cx >> 5
+    rz = cz >> 5
+    mca_path = os.path.join(region_dir, f"r.{rx}.{rz}.mca")
+
+    for _ in range(30):
+        if os.path.exists(mca_path):
+            try:
+                region = anvil.Region.from_file(mca_path)
+                chunk = anvil.Chunk.from_region(region, cx & 31, cz & 31)
+                break
+            except Exception:
+                pass
+        time.sleep(0.15)
+    else:
+        raise RuntimeError(f"Chunk {cx},{cz} not flushed to {mca_path}")
+
+    grid = np.full((16, y_height, 16), "air", dtype=object)
+    for x in range(16):
+        for z in range(16):
+            for dy in range(y_height):
+                wy = y_start + dy
+                try:
+                    b = chunk.get_block(x, wy, z)
+                    if b is not None and b.id not in ("air", "cave_air", "void_air"):
+                        grid[x, dy, z] = b.id
+                except Exception:
+                    pass
+
+    return greedy_mesh_3d(grid)
+
+@app.get("/")
+def health():
+    return {"status": "ok"}
+
+@app.get("/chunk")
+def get_chunk(
+    cx: int = Query(...),
+    cz: int = Query(...),
+    seed: int = Query(12345),
+    dim: str = Query("overworld"),
+):
+    with lock:
+        regions = fetch_vanilla_chunk(cx, cz, seed, dim)
+
+    return JSONResponse(
+        {
+            "ok": True,
+            "cx": cx,
+            "cz": cz,
+            "seed": seed,
+            "dim": dim,
+            "regions": regions,
+            "entities": [],
+        }
+    )
