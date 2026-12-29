@@ -33,18 +33,18 @@ public class ChunkBridge extends JavaPlugin {
 
                     final String targetWorld = worldName;
                     final int yStart = "overworld".equals(dim) ? -64 : 0;
-                    final int yHeight = "overworld".equals(dim) ? 192 : 128;
+                    final int yHeight = "overworld".equals(dim) ? 256 : 128;
 
                     String rawBlocks = Bukkit.getScheduler().callSyncMethod(this, (Callable<String>) () -> {
                         World w = Bukkit.getWorld(targetWorld);
                         if (w == null) return "ERR:world_null";
                         Chunk chunk = w.getChunkAt(cx, cz);
-                        StringBuilder sb = new StringBuilder(16 * yHeight * 16 * 12);
+                        StringBuilder sb = new StringBuilder(16 * yHeight * 16 * 14);
                         for (int x = 0; x < 16; x++) {
                             for (int dy = 0; dy < yHeight; dy++) {
                                 int wy = yStart + dy;
                                 for (int z = 0; z < 16; z++) {
-                                    String id = chunk.getBlock(x, wy, z).getType().name().toLowerCase();
+                                    String id = chunk.getBlock(x, wy, z).getBlockData().getMaterial().getKey().getKey();
                                     sb.append(id).append('\n');
                                 }
                             }
