@@ -40,6 +40,7 @@ def prepare_mc_files(seed: int):
 
     props = (
         "server-port=25565\n"
+        "level-name=world\n"
         f"level-seed={seed}\n"
         "view-distance=2\n"
         "simulation-distance=2\n"
@@ -182,35 +183,15 @@ def greedy_mesh_3d(grid: np.ndarray) -> list:
 
 def find_mca_file(dim: str, rx: int, rz: int) -> str:
     target_name = f"r.{rx}.{rz}.mca"
-    candidates = [
-        os.path.join(MC_DIR, "world", "region", target_name),
-        os.path.join(MC_DIR, "world", "dimensions", "minecraft", "overworld", "region", target_name),
-    ]
-    if dim == "nether":
-        candidates = [
-            os.path.join(MC_DIR, "world_nether", "DIM-1", "region", target_name),
-            os.path.join(MC_DIR, "world", "DIM-1", "region", target_name),
-            os.path.join(MC_DIR, "world", "dimensions", "minecraft", "the_nether", "region", target_name),
-        ]
-    elif dim == "end":
-        candidates = [
-            os.path.join(MC_DIR, "world_the_end", "DIM1", "region", target_name),
-            os.path.join(MC_DIR, "world", "DIM1", "region", target_name),
-            os.path.join(MC_DIR, "world", "dimensions", "minecraft", "the_end", "region", target_name),
-        ]
-
-    for c in candidates:
-        if os.path.exists(c):
-            return c
-
     for root, _, files in os.walk(MC_DIR):
         if target_name in files:
+            full = os.path.join(root, target_name)
             if dim == "nether" and ("nether" in root or "DIM-1" in root):
-                return os.path.join(root, target_name)
+                return full
             if dim == "end" and ("end" in root or "DIM1" in root):
-                return os.path.join(root, target_name)
+                return full
             if dim == "overworld" and "DIM" not in root and "nether" not in root and "end" not in root:
-                return os.path.join(root, target_name)
+                return full
     return ""
 
 def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
@@ -230,13 +211,14 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     wx = cx * 16 + 8
     wz = cz * 16 + 8
 
-    send_mc_cmd(f"execute in {dim_cmd} if block {wx} 64 {wz} air")
-    time.sleep(0.4)
     send_mc_cmd(f"execute in {dim_cmd} run forceload add {wx} {wz}")
-    time.sleep(0.6)
+    time.sleep(0.5)
+    send_mc_cmd(f"execute in {dim_cmd} if block {wx} 64 {wz} air")
+    time.sleep(0.5)
+    send_mc_cmd(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
+    time.sleep(0.3)
     send_mc_cmd("save-all flush")
     time.sleep(0.8)
-    send_mc_cmd(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
 
     rx = cx >> 5
     rz = cz >> 5
@@ -254,8 +236,7 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
                 break
             except Exception as ex:
                 last_err = str(ex)
-        if attempt in (4, 10, 18):
-            send_mc_cmd(f"execute in {dim_cmd} if block {wx} 64 {wz} air")
+        if attempt in (5, 12, 20):
             send_mc_cmd("save-all flush")
         time.sleep(0.3)
 
@@ -265,7 +246,8 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
             for fn in files:
                 if fn.endswith(".mca"):
                     all_mca.append(os.path.join(root, fn))
-        raise RuntimeError(f"Chunk {cx},{cz} failed ({found_path or 'no_mca'}): {last_err} | mca={all_mca[:4]}")
+        logs_tail = " || ".join(boot_log_lines[-4:])
+        raise RuntimeError(f"Chunk {cx},{cz} ({found_path or 'no_mca'}): {last_err} | mca={all_mca} | log={logs_tail}")
 
     grid = np.full((16, y_height, 16), "air", dtype=object)
     for x in range(16):
