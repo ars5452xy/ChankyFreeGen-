@@ -8,9 +8,11 @@ RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt
 
 RUN mkdir -p /app/mc && \
     UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36" && \
-    VER=$(curl -fsSL -A "$UA" "https://papermc.io" | jq -r '.versions | to_entries | map(.value[]) | last') && \
+    HOST="fill.papermc.io" && \
+    BASE="https://${HOST}/v3/projects/paper" && \
+    VER=$(curl -fsSL -A "$UA" "$BASE" | jq -r '.versions | to_entries | map(.value[]) | last') && \
     echo "Latest PaperMC version: $VER" && \
-    DL_URL=$(curl -fsSL -A "$UA" "https://papermc.io{VER}/builds/latest" | jq -r '.downloads["server:default"].url') && \
+    DL_URL=$(curl -fsSL -A "$UA" "${BASE}/versions/${VER}/builds/latest" | jq -r '.downloads["server:default"].url') && \
     echo "Downloading from: $DL_URL" && \
     curl -fsSL -A "$UA" -o /app/mc/paper.jar "$DL_URL" && \
     unzip -tq /app/mc/paper.jar
