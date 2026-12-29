@@ -83,7 +83,7 @@ def boot_mc_background(seed: int):
                 "-XX:MaxGCPauseMillis=50",
                 "-jar",
                 "paper.jar",
-                "--nogui",
+                "nogui",
             ],
             cwd=MC_DIR,
             stdout=log_file,
