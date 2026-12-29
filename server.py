@@ -5,8 +5,6 @@ import numpy as np
 import subprocess
 import threading
 import traceback
-import socket
-import struct
 import shutil
 import time
 import os
@@ -14,55 +12,18 @@ import os
 app = FastAPI(title="VanillaChunkAPI")
 
 MC_DIR = "/app/mc"
-RCON_PASS = "fcg_secret_rcon"
 
 mc_proc = None
 current_seed = None
 is_booting = False
 boot_error = None
+boot_log_lines = []
 lock = threading.Lock()
 
-def rcon_exec(cmd: str, timeout: float = 8.0, retries: int = 6) -> str:
-    last_ex = None
-    for attempt in range(retries):
-        try:
-            with socket.create_connection(("127.0.0.1", 25575), timeout=timeout) as s:
-                s.settimeout(timeout)
-
-                def write_packet(req_id: int, p_type: int, text: str):
-                    body = struct.pack("<ii", req_id, p_type) + text.encode("utf-8") + b"\x00\x00"
-                    s.sendall(struct.pack("<i", len(body)) + body)
-
-                def read_packet():
-                    raw_len = b""
-                    while len(raw_len) < 4:
-                        chunk = s.recv(4 - len(raw_len))
-                        if not chunk:
-                            raise ConnectionError("RCON closed")
-                        raw_len += chunk
-                    pkt_len = struct.unpack("<i", raw_len)[0]
-                    buf = b""
-                    while len(buf) < pkt_len:
-                        chunk = s.recv(pkt_len - len(buf))
-                        if not chunk:
-                            raise ConnectionError("RCON closed")
-                        buf += chunk
-                    req_id, p_type = struct.unpack("<ii", buf[:8])
-                    return req_id, p_type, buf[8:-2].decode("utf-8", errors="ignore")
-
-                write_packet(1, 3, RCON_PASS)
-                rid, _, _ = read_packet()
-                if rid == -1:
-                    raise PermissionError("RCON auth failed")
-
-                write_packet(2, 2, cmd)
-                _, _, out = read_packet()
-                return out
-        except Exception as ex:
-            last_ex = ex
-            if attempt + 1 < retries:
-                time.sleep(0.5)
-    raise last_ex
+def send_mc_cmd(cmd: str):
+    if mc_proc is not None and mc_proc.poll() is None and mc_proc.stdin is not None:
+        mc_proc.stdin.write(cmd + "\n")
+        mc_proc.stdin.flush()
 
 def prepare_mc_files(seed: int):
     os.makedirs(MC_DIR, exist_ok=True)
@@ -75,11 +36,6 @@ def prepare_mc_files(seed: int):
 
     props = (
         "server-port=25565\n"
-        "server-ip=127.0.0.1\n"
-        "enable-rcon=true\n"
-        "rcon.ip=127.0.0.1\n"
-        "rcon.port=25575\n"
-        f"rcon.password={RCON_PASS}\n"
         f"level-seed={seed}\n"
         "view-distance=2\n"
         "simulation-distance=2\n"
@@ -98,16 +54,17 @@ def stop_mc():
     global mc_proc
     if mc_proc is not None and mc_proc.poll() is None:
         try:
-            rcon_exec("stop", timeout=5.0, retries=2)
+            send_mc_cmd("stop")
             mc_proc.wait(timeout=15)
         except Exception:
             mc_proc.kill()
     mc_proc = None
 
 def boot_mc_background(seed: int):
-    global mc_proc, current_seed, is_booting, boot_error
+    global mc_proc, current_seed, is_booting, boot_error, boot_log_lines
     try:
         stop_mc()
+        boot_log_lines = []
         if current_seed != seed:
             for folder in ("world", "world_nether", "world_the_end"):
                 p = os.path.join(MC_DIR, folder)
@@ -117,7 +74,6 @@ def boot_mc_background(seed: int):
 
         prepare_mc_files(seed)
 
-        log_file = open(os.path.join(MC_DIR, "latest_boot.log"), "w", encoding="utf-8")
         mc_proc = subprocess.Popen(
             [
                 "java",
@@ -130,25 +86,33 @@ def boot_mc_background(seed: int):
                 "nogui",
             ],
             cwd=MC_DIR,
-            stdout=log_file,
-            stderr=log_file,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
         )
 
-        for _ in range(180):
+        start_ts = time.time()
+        while time.time() - start_ts < 120:
             if mc_proc.poll() is not None:
-                with open(os.path.join(MC_DIR, "latest_boot.log"), "r", encoding="utf-8", errors="ignore") as f:
-                    err_txt = f.read()[-300:]
-                boot_error = f"Java exit {mc_proc.returncode}: {err_txt}"
+                tail = " | ".join(boot_log_lines[-5:])
+                boot_error = f"Java exit {mc_proc.returncode}: {tail}"
                 return
-            try:
-                res = rcon_exec("list", timeout=2.0, retries=1)
-                if "players" in res.lower():
-                    time.sleep(2.0)
+
+            line = mc_proc.stdout.readline()
+            if line:
+                clean = line.strip()
+                boot_log_lines.append(clean)
+                if len(boot_log_lines) > 40:
+                    boot_log_lines.pop(0)
+                if "Done (" in clean and "For help" in clean:
                     boot_error = None
                     return
-            except Exception:
-                time.sleep(0.5)
-        boot_error = "PaperMC startup timeout"
+            else:
+                time.sleep(0.1)
+
+        boot_error = "Timeout waiting for Done(): " + " | ".join(boot_log_lines[-4:])
     except Exception as e:
         boot_error = str(e)
     finally:
@@ -211,11 +175,11 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     wx = cx * 16
     wz = cz * 16
 
-    rcon_exec(f"execute in {dim_cmd} run forceload add {wx} {wz}")
+    send_mc_cmd(f"execute in {dim_cmd} run forceload add {wx} {wz}")
     time.sleep(0.5)
-    rcon_exec("save-all flush")
+    send_mc_cmd("save-all flush")
     time.sleep(0.5)
-    rcon_exec(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
+    send_mc_cmd(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
 
     rx = cx >> 5
     rz = cz >> 5
@@ -252,12 +216,13 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
 
 @app.get("/")
 def health():
-    tail = ""
-    lp = os.path.join(MC_DIR, "latest_boot.log")
-    if os.path.exists(lp):
-        with open(lp, "r", encoding="utf-8", errors="ignore") as f:
-            tail = f.read()[-1500:]
-    return {"status": "ok", "booting": is_booting, "seed": current_seed, "error": boot_error, "log": tail}
+    return {
+        "status": "ok",
+        "booting": is_booting,
+        "seed": current_seed,
+        "error": boot_error,
+        "log": boot_log_lines[-15:],
+    }
 
 @app.get("/chunk")
 def get_chunk(
