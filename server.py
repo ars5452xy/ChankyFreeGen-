@@ -18,6 +18,10 @@ current_seed = None
 is_booting = False
 boot_error = None
 boot_log_lines = []
+
+chunk_cache = {}
+chunk_jobs = {}
+chunk_errors = {}
 lock = threading.Lock()
 
 def send_mc_cmd(cmd: str):
@@ -60,11 +64,30 @@ def stop_mc():
             mc_proc.kill()
     mc_proc = None
 
+def drain_stdout(proc):
+    global boot_log_lines
+    try:
+        while proc.poll() is None and proc.stdout is not None:
+            line = proc.stdout.readline()
+            if line:
+                clean = line.strip()
+                boot_log_lines.append(clean)
+                if len(boot_log_lines) > 40:
+                    boot_log_lines.pop(0)
+            else:
+                time.sleep(0.1)
+    except Exception:
+        pass
+
 def boot_mc_background(seed: int):
-    global mc_proc, current_seed, is_booting, boot_error, boot_log_lines
+    global mc_proc, current_seed, is_booting, boot_error, boot_log_lines, chunk_cache, chunk_jobs, chunk_errors
     try:
         stop_mc()
         boot_log_lines = []
+        chunk_cache.clear()
+        chunk_jobs.clear()
+        chunk_errors.clear()
+
         if current_seed != seed:
             for folder in ("world", "world_nether", "world_the_end"):
                 p = os.path.join(MC_DIR, folder)
@@ -108,6 +131,7 @@ def boot_mc_background(seed: int):
                     boot_log_lines.pop(0)
                 if "Done (" in clean and "For help" in clean:
                     boot_error = None
+                    threading.Thread(target=drain_stdout, args=(mc_proc,), daemon=True).start()
                     return
             else:
                 time.sleep(0.1)
@@ -176,9 +200,9 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     wz = cz * 16
 
     send_mc_cmd(f"execute in {dim_cmd} run forceload add {wx} {wz}")
-    time.sleep(0.5)
+    time.sleep(0.4)
     send_mc_cmd("save-all flush")
-    time.sleep(0.5)
+    time.sleep(0.4)
     send_mc_cmd(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
 
     rx = cx >> 5
@@ -214,6 +238,16 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
 
     return greedy_mesh_3d(grid)
 
+def build_chunk_worker(key):
+    cx, cz, seed, dim = key
+    try:
+        regions = fetch_vanilla_chunk(cx, cz, seed, dim)
+        chunk_cache[key] = regions
+    except Exception as e:
+        chunk_errors[key] = str(e)
+    finally:
+        chunk_jobs.pop(key, None)
+
 @app.get("/")
 def health():
     return {
@@ -221,6 +255,7 @@ def health():
         "booting": is_booting,
         "seed": current_seed,
         "error": boot_error,
+        "cached_chunks": len(chunk_cache),
         "log": boot_log_lines[-15:],
     }
 
@@ -244,8 +279,16 @@ def get_chunk(
                 threading.Thread(target=boot_mc_background, args=(seed,), daemon=True).start()
             return JSONResponse({"ready": 0, "status": "warming_up"})
 
-        try:
-            regions = fetch_vanilla_chunk(cx, cz, seed, dim)
-            return JSONResponse({"ready": 1, "status": "ready", "cx": cx, "cz": cz, "seed": seed, "dim": dim, "regions": regions})
-        except Exception as e:
-            return JSONResponse({"ready": -1, "status": "error", "error": str(e), "trace": traceback.format_exc()})
+        key = (cx, cz, seed, dim)
+        if key in chunk_cache:
+            return JSONResponse({"ready": 1, "status": "ready", "cx": cx, "cz": cz, "seed": seed, "dim": dim, "regions": chunk_cache[key]})
+
+        if key in chunk_errors:
+            err = chunk_errors.pop(key)
+            return JSONResponse({"ready": -1, "status": "error", "error": err})
+
+        if key not in chunk_jobs:
+            chunk_jobs[key] = True
+            threading.Thread(target=build_chunk_worker, args=(key,), daemon=True).start()
+
+        return JSONResponse({"ready": 0, "status": "generating_chunk"})
