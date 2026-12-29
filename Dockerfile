@@ -10,7 +10,7 @@ RUN mkdir -p /app/mc/plugins /app/plugin_src/fcg /app/plugin_build && \
     UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36" && \
     HOST="fill.papermc.io" && \
     BASE="https://${HOST}/v3/projects/paper" && \
-    VER=$(curl -fsSL -A "$UA" "$BASE" | jq -r '[.versions | to_entries[].value[]] | sort_by(split(".") | map(tonumber? // 0)) | last') && \
+    VER=$(curl -fsSL -A "$UA" "$BASE" | jq -r '[.versions | to_entries[].value[]] | map(select(startswith("26.2"))) | sort_by(split(".") | map(tonumber? // 0)) | last') && \
     echo "=== INSTALLED PAPER VERSION: $VER ===" && \
     DL_URL=$(curl -fsSL -A "$UA" "${BASE}/versions/${VER}/builds/latest" | jq -r '.downloads["server:default"].url') && \
     curl -fsSL -A "$UA" -o /app/mc/paper.jar "$DL_URL" && \
