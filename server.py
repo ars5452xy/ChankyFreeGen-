@@ -57,6 +57,20 @@ chunk_jobs = {}
 chunk_errors = {}
 lock = threading.Lock()
 
+def parse_mc_seed(raw_seed: str) -> int:
+    s = (raw_seed or "").strip()
+    if not s:
+        return 12345
+    try:
+        return int(s)
+    except ValueError:
+        h = 0
+        for ch in s:
+            h = (31 * h + ord(ch)) & 0xFFFFFFFF
+        if h >= 0x80000000:
+            h -= 0x100000000
+        return h
+
 def compact_json(obj) -> Response:
     raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
     return Response(content=raw, media_type="application/json")
@@ -107,7 +121,7 @@ def drain_stdout(proc):
             if line:
                 clean = line.strip()
                 boot_log_lines.append(clean)
-                if len(boot_log_lines) > 50:
+                if len(boot_log_lines) > 60:
                     boot_log_lines.pop(0)
             else:
                 time.sleep(0.1)
@@ -152,7 +166,7 @@ def boot_mc_background(seed: int):
         )
 
         start_ts = time.time()
-        while time.time() - start_ts < 120:
+        while time.time() - start_ts < 150:
             if mc_proc.poll() is not None:
                 tail = " | ".join(boot_log_lines[-5:])
                 boot_error = f"Java exit {mc_proc.returncode}: {tail}"
@@ -162,7 +176,7 @@ def boot_mc_background(seed: int):
             if line:
                 clean = line.strip()
                 boot_log_lines.append(clean)
-                if len(boot_log_lines) > 50:
+                if len(boot_log_lines) > 60:
                     boot_log_lines.pop(0)
                 if "Done (" in clean and "For help" in clean:
                     boot_error = None
@@ -240,13 +254,13 @@ def split_into_pages(palette: list, regions: list, max_chars: int = 18500) -> li
 
 def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     y_height = 320 if dim == "overworld" else (256 if dim == "end" else 128)
-    base_url = f"http://{BRIDGE_HOST}:{BRIDGE_PORT}/raw"
+    target = "http://" + BRIDGE_HOST + ":" + str(BRIDGE_PORT) + "/raw"
     try:
-        resp = requests.get(base_url, params={"cx": cx, "cz": cz, "dim": dim}, timeout=30)
+        resp = requests.get(target, params={"cx": cx, "cz": cz, "dim": dim}, timeout=30)
         resp.raise_for_status()
     except Exception as ex:
-        plug_logs = [l for l in boot_log_lines if "ChunkBridge" in l or "ERROR" in l or "Exception" in l]
-        raise RuntimeError(f"Bridge err: {ex} | logs: {' || '.join(plug_logs[-4:])}")
+        plug_logs = [l for l in boot_log_lines if "ChunkBridge" in l or "ERROR" in l or "Exception" in l or "failed" in l]
+        raise RuntimeError(f"Bridge err: {ex} | logs: {' || '.join(plug_logs[-5:])}")
 
     txt = resp.text
     if txt.startswith("ERR:"):
@@ -295,13 +309,14 @@ def health():
 def get_chunk(
     cx: int = Query(...),
     cz: int = Query(...),
-    seed: int = Query(12345),
+    seed: str = Query("12345"),
     dim: str = Query("overworld"),
     page: int = Query(0),
 ):
     global is_booting, boot_error
+    num_seed = parse_mc_seed(seed)
     with lock:
-        ready = (mc_proc is not None and mc_proc.poll() is None and current_seed == seed and not is_booting)
+        ready = (mc_proc is not None and mc_proc.poll() is None and current_seed == num_seed and not is_booting)
         if not ready:
             if boot_error and not is_booting:
                 err_msg = boot_error
@@ -309,10 +324,10 @@ def get_chunk(
                 return compact_json({"ready": -1, "status": "error", "error": err_msg})
             if not is_booting:
                 is_booting = True
-                threading.Thread(target=boot_mc_background, args=(seed,), daemon=True).start()
+                threading.Thread(target=boot_mc_background, args=(num_seed,), daemon=True).start()
             return compact_json({"ready": 0, "status": "warming_up"})
 
-        key = (cx, cz, seed, dim)
+        key = (cx, cz, num_seed, dim)
         if key in chunk_cache:
             palette, pages = chunk_cache[key]
             total = len(pages)
