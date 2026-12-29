@@ -19,6 +19,8 @@ API_PATH = "/v2/projects/paper"
 
 mc_proc = None
 current_seed = None
+is_booting = False
+boot_error = None
 lock = threading.Lock()
 
 def prepare_mc_files(seed: int):
@@ -27,17 +29,18 @@ def prepare_mc_files(seed: int):
 
     if not os.path.exists(jar_path):
         base = f"https://{API_HOST}{API_PATH}"
-        proj = requests.get(base, timeout=15).json()
+        proj = requests.get(base, timeout=20).json()
         ver = proj["versions"][-1]
-        builds = requests.get(f"{base}/versions/{ver}/builds", timeout=15).json()
+        builds = requests.get(f"{base}/versions/{ver}/builds", timeout=20).json()
         last_b = builds["builds"][-1]
         b_num = last_b["build"]
         jar_name = last_b["downloads"]["application"]["name"]
         dl_url = f"{base}/versions/{ver}/builds/{b_num}/downloads/{jar_name}"
-        with requests.get(dl_url, stream=True, timeout=60) as r:
+        with requests.get(dl_url, stream=True, timeout=120) as r:
             r.raise_for_status()
-            with open(jar_path, "wb") as f:
+            with open(jar_path + ".tmp", "wb") as f:
                 shutil.copyfileobj(r.raw, f)
+        os.replace(jar_path + ".tmp", jar_path)
 
     with open(os.path.join(MC_DIR, "eula.txt"), "w", encoding="utf-8") as f:
         f.write("eula=true\n")
@@ -72,47 +75,50 @@ def stop_mc():
             mc_proc.kill()
     mc_proc = None
 
-def ensure_mc_running(seed: int):
-    global mc_proc, current_seed
-    if mc_proc is not None and mc_proc.poll() is None and current_seed == seed:
-        return
+def boot_mc_background(seed: int):
+    global mc_proc, current_seed, is_booting, boot_error
+    try:
+        stop_mc()
+        if current_seed != seed:
+            for folder in ("world", "world_nether", "world_the_end"):
+                p = os.path.join(MC_DIR, folder)
+                if os.path.exists(p):
+                    shutil.rmtree(p, ignore_errors=True)
+            current_seed = seed
 
-    stop_mc()
+        prepare_mc_files(seed)
 
-    if current_seed != seed:
-        for folder in ("world", "world_nether", "world_the_end"):
-            p = os.path.join(MC_DIR, folder)
-            if os.path.exists(p):
-                shutil.rmtree(p, ignore_errors=True)
-        current_seed = seed
+        mc_proc = subprocess.Popen(
+            [
+                "java",
+                "-Xms520M",
+                "-Xmx680M",
+                "-XX:+UseG1GC",
+                "-XX:MaxGCPauseMillis=50",
+                "-jar",
+                "paper.jar",
+                "--nogui",
+            ],
+            cwd=MC_DIR,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
-    prepare_mc_files(seed)
-
-    mc_proc = subprocess.Popen(
-        [
-            "java",
-            "-Xms520M",
-            "-Xmx680M",
-            "-XX:+UseG1GC",
-            "-XX:MaxGCPauseMillis=50",
-            "-jar",
-            "paper.jar",
-            "--nogui",
-        ],
-        cwd=MC_DIR,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-    for _ in range(120):
-        try:
-            with MCRcon("127.0.0.1", RCON_PASS, port=25575) as mcr:
-                res = mcr.command("list")
-                if "players" in res.lower():
-                    return
-        except Exception:
-            time.sleep(0.5)
-    raise RuntimeError("Vanilla Minecraft server startup timeout")
+        for _ in range(180):
+            try:
+                with MCRcon("127.0.0.1", RCON_PASS, port=25575) as mcr:
+                    res = mcr.command("list")
+                    if "players" in res.lower():
+                        boot_error = None
+                        is_booting = False
+                        return
+            except Exception:
+                time.sleep(0.5)
+        boot_error = "PaperMC startup timeout"
+    except Exception as e:
+        boot_error = str(e)
+    finally:
+        is_booting = False
 
 def greedy_mesh_3d(grid: np.ndarray) -> list:
     sx, sy, sz = grid.shape
@@ -152,8 +158,6 @@ def greedy_mesh_3d(grid: np.ndarray) -> list:
     return regions
 
 def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
-    ensure_mc_running(seed)
-
     dim_cmd = "minecraft:overworld"
     region_dir = os.path.join(MC_DIR, "world", "region")
     y_start = -64
@@ -175,9 +179,9 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
 
     with MCRcon("127.0.0.1", RCON_PASS, port=25575) as mcr:
         mcr.command(f"execute in {dim_cmd} run forceload add {wx} {wz}")
-        time.sleep(0.3)
-        mcr.command("save-all flush")
         time.sleep(0.25)
+        mcr.command("save-all flush")
+        time.sleep(0.2)
         mcr.command(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
 
     rx = cx >> 5
@@ -194,7 +198,7 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
                 pass
         time.sleep(0.15)
     else:
-        raise RuntimeError(f"Chunk {cx},{cz} not flushed to {mca_path}")
+        raise RuntimeError(f"Chunk {cx},{cz} not flushed")
 
     grid = np.full((16, y_height, 16), "air", dtype=object)
     for x in range(16):
@@ -212,7 +216,7 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
 
 @app.get("/")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "booting": is_booting, "seed": current_seed, "error": boot_error}
 
 @app.get("/chunk")
 def get_chunk(
@@ -221,17 +225,14 @@ def get_chunk(
     seed: int = Query(12345),
     dim: str = Query("overworld"),
 ):
+    global is_booting
     with lock:
-        regions = fetch_vanilla_chunk(cx, cz, seed, dim)
+        ready = (mc_proc is not None and mc_proc.poll() is None and current_seed == seed and not is_booting)
+        if not ready:
+            if not is_booting:
+                is_booting = True
+                threading.Thread(target=boot_mc_background, args=(seed,), daemon=True).start()
+            return JSONResponse({"ready": 0, "status": "warming_up", "error": boot_error})
 
-    return JSONResponse(
-        {
-            "ok": True,
-            "cx": cx,
-            "cz": cz,
-            "seed": seed,
-            "dim": dim,
-            "regions": regions,
-            "entities": [],
-        }
-    )
+        regions = fetch_vanilla_chunk(cx, cz, seed, dim)
+        return JSONResponse({"ready": 1, "status": "ready", "cx": cx, "cz": cz, "seed": seed, "dim": dim, "regions": regions})
