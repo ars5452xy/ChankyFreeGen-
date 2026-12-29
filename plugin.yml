@@ -1,0 +1,4 @@
+name: ChunkBridge
+version: 1.0
+main: fcg.ChunkBridge
+api-version: '1.21'
