@@ -1,10 +1,11 @@
 from fastapi import FastAPI, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import Response
 import numpy as np
 import requests
 import subprocess
 import threading
 import shutil
+import json
 import time
 import os
 
@@ -13,6 +14,62 @@ app = FastAPI(title="VanillaChunkAPI")
 MC_DIR = "/app/mc"
 BRIDGE_HOST = "127.0.0.1"
 BRIDGE_PORT = 8081
+
+BLOCK_PALETTE = [
+    "stone", "bedrock", "deepslate", "cobbled_deepslate", "polished_deepslate",
+    "deepslate_bricks", "deepslate_tiles", "tuff", "tuff_bricks", "polished_tuff",
+    "cobblestone", "mossy_cobblestone", "stone_bricks", "mossy_stone_bricks",
+    "cracked_stone_bricks", "smooth_stone", "granite", "polished_granite",
+    "diorite", "polished_diorite", "andesite", "polished_andesite", "calcite",
+    "smooth_basalt", "basalt", "polished_basalt", "blackstone", "gilded_blackstone",
+    "polished_blackstone", "polished_blackstone_bricks", "amethyst_block",
+    "budding_amethyst", "amethyst_cluster", "dripstone_block", "pointed_dripstone",
+    "moss_block", "moss_carpet", "clay", "mud", "packed_mud", "mud_bricks",
+    "gravel", "suspicious_gravel", "suspicious_sand", "dirt", "coarse_dirt",
+    "podzol", "rooted_dirt", "dirt_path", "farmland", "grass_block", "mycelium",
+    "sand", "red_sand", "sandstone", "chiseled_sandstone", "cut_sandstone",
+    "smooth_sandstone", "red_sandstone", "terracotta", "orange_terracotta",
+    "red_terracotta", "yellow_terracotta", "white_terracotta", "brown_terracotta",
+    "light_gray_terracotta", "sculk", "sculk_vein", "sculk_catalyst",
+    "sculk_sensor", "sculk_shrieker", "snow_block", "snow", "powder_snow",
+    "ice", "packed_ice", "blue_ice", "water", "lava", "obsidian",
+    "crying_obsidian", "magma_block", "coal_ore", "deepslate_coal_ore",
+    "coal_block", "iron_ore", "deepslate_iron_ore", "raw_iron_block",
+    "copper_ore", "deepslate_copper_ore", "raw_copper_block", "gold_ore",
+    "deepslate_gold_ore", "gold_block", "redstone_ore", "deepslate_redstone_ore",
+    "lapis_ore", "deepslate_lapis_ore", "diamond_ore", "deepslate_diamond_ore",
+    "emerald_ore", "deepslate_emerald_ore", "oak_log", "oak_leaves", "oak_planks",
+    "oak_fence", "birch_log", "birch_leaves", "birch_planks", "spruce_log",
+    "spruce_leaves", "spruce_planks", "jungle_log", "jungle_leaves", "acacia_log",
+    "acacia_leaves", "dark_oak_log", "dark_oak_leaves", "dark_oak_planks",
+    "cherry_log", "cherry_leaves", "mangrove_log", "mangrove_leaves",
+    "mangrove_roots", "muddy_mangrove_roots", "azalea", "flowering_azalea",
+    "azalea_leaves", "flowering_azalea_leaves", "cave_vines", "cave_vines_plant",
+    "glow_lichen", "spore_blossom", "big_dripleaf", "small_dripleaf",
+    "hanging_roots", "vine", "lily_pad", "sugar_cane", "cactus", "dead_bush",
+    "short_grass", "tall_grass", "fern", "large_fern", "sweet_berry_bush",
+    "pink_petals", "brown_mushroom", "red_mushroom", "brown_mushroom_block",
+    "red_mushroom_block", "mushroom_stem", "bamboo", "kelp", "kelp_plant",
+    "seagrass", "tall_seagrass", "sea_pickle", "sponge", "wet_sponge",
+    "prismarine", "prismarine_bricks", "dark_prismarine", "sea_lantern",
+    "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "red_tulip",
+    "orange_tulip", "white_tulip", "pink_tulip", "oxeye_daisy", "cornflower",
+    "lily_of_the_valley", "sunflower", "lilac", "rose_bush", "peony", "pumpkin",
+    "melon", "hay_block", "cobweb", "rail", "chest", "spawner", "bookshelf",
+    "crafting_table", "furnace", "torch", "soul_torch", "lantern", "soul_lantern",
+    "iron_chain", "iron_bars", "bell", "campfire", "netherrack", "soul_sand",
+    "soul_soil", "nether_quartz_ore", "nether_gold_ore", "ancient_debris",
+    "glowstone", "shroomlight", "nether_bricks", "red_nether_bricks",
+    "cracked_nether_bricks", "chiseled_nether_bricks", "nether_brick_fence",
+    "nether_wart_block", "warped_wart_block", "crimson_nylium", "warped_nylium",
+    "crimson_stem", "warped_stem", "crimson_fungus", "warped_fungus",
+    "crimson_roots", "warped_roots", "nether_sprouts", "weeping_vines",
+    "twisting_vines", "bone_block", "end_stone", "end_stone_bricks",
+    "purpur_block", "purpur_pillar", "end_rod", "chorus_plant", "chorus_flower"
+]
+BLOCK_TO_ID = {name: i for i, name in enumerate(BLOCK_PALETTE)}
+BLOCK_TO_ID["grass"] = BLOCK_TO_ID["short_grass"]
+BLOCK_TO_ID["chain"] = BLOCK_TO_ID["iron_chain"]
 
 mc_proc = None
 current_seed = None
@@ -24,6 +81,10 @@ chunk_cache = {}
 chunk_jobs = {}
 chunk_errors = {}
 lock = threading.Lock()
+
+def compact_json(obj) -> Response:
+    raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+    return Response(content=raw, media_type="application/json")
 
 def send_mc_cmd(cmd: str):
     if mc_proc is not None and mc_proc.poll() is None and mc_proc.stdin is not None:
@@ -140,7 +201,6 @@ def boot_mc_background(seed: int):
         boot_error = str(e)
     finally:
         is_booting = False
-
 def greedy_mesh_3d(grid: np.ndarray) -> list:
     sx, sy, sz = grid.shape
     visited = np.zeros((sx, sy, sz), dtype=bool)
@@ -174,9 +234,29 @@ def greedy_mesh_3d(grid: np.ndarray) -> list:
                         break
 
                 visited[x : x2 + 1, y : y2 + 1, z : z2 + 1] = True
-                regions.append([str(blk), int(x), int(y + 1), int(z), int(x2), int(y2 + 1), int(z2)])
+                blk_idx = BLOCK_TO_ID.get(str(blk), 0)
+                regions.append([blk_idx, int(x), int(y + 1), int(z), int(x2), int(y2 + 1), int(z2)])
 
     return regions
+
+def split_into_pages(regions: list, max_chars: int = 19000) -> list:
+    if not regions:
+        return [[]]
+    pages = []
+    cur = []
+    cur_len = 120
+    for r in regions:
+        r_len = len(json.dumps(r, separators=(",", ":"))) + 1
+        if cur and cur_len + r_len > max_chars:
+            pages.append(cur)
+            cur = [r]
+            cur_len = 120 + r_len
+        else:
+            cur.append(r)
+            cur_len += r_len
+    if cur:
+        pages.append(cur)
+    return pages
 
 def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     y_height = 192 if dim == "overworld" else 128
@@ -198,13 +278,14 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
         raise RuntimeError(f"Incomplete chunk dump: {len(lines)}/{expected}")
 
     grid = np.array(lines[:expected], dtype=object).reshape((16, y_height, 16))
-    return greedy_mesh_3d(grid)
+    regions = greedy_mesh_3d(grid)
+    return split_into_pages(regions, max_chars=19000)
 
 def build_chunk_worker(key):
     cx, cz, seed, dim = key
     try:
-        regions = fetch_vanilla_chunk(cx, cz, seed, dim)
-        chunk_cache[key] = regions
+        pages = fetch_vanilla_chunk(cx, cz, seed, dim)
+        chunk_cache[key] = pages
     except Exception as e:
         chunk_errors[key] = str(e)
     finally:
@@ -227,6 +308,7 @@ def get_chunk(
     cz: int = Query(...),
     seed: int = Query(12345),
     dim: str = Query("overworld"),
+    page: int = Query(0),
 ):
     global is_booting, boot_error
     with lock:
@@ -235,22 +317,32 @@ def get_chunk(
             if boot_error and not is_booting:
                 err_msg = boot_error
                 boot_error = None
-                return JSONResponse({"ready": -1, "status": "error", "error": err_msg})
+                return compact_json({"ready": -1, "status": "error", "error": err_msg})
             if not is_booting:
                 is_booting = True
                 threading.Thread(target=boot_mc_background, args=(seed,), daemon=True).start()
-            return JSONResponse({"ready": 0, "status": "warming_up"})
+            return compact_json({"ready": 0, "status": "warming_up"})
 
         key = (cx, cz, seed, dim)
         if key in chunk_cache:
-            return JSONResponse({"ready": 1, "status": "ready", "cx": cx, "cz": cz, "seed": seed, "dim": dim, "regions": chunk_cache[key]})
+            pages = chunk_cache[key]
+            total = len(pages)
+            idx = max(0, min(page, total - 1))
+            return compact_json({
+                "ready": 1,
+                "cx": cx,
+                "cz": cz,
+                "page": idx,
+                "pages": total,
+                "regions": pages[idx],
+            })
 
         if key in chunk_errors:
             err = chunk_errors.pop(key)
-            return JSONResponse({"ready": -1, "status": "error", "error": err})
+            return compact_json({"ready": -1, "status": "error", "error": err})
 
         if key not in chunk_jobs:
             chunk_jobs[key] = True
             threading.Thread(target=build_chunk_worker, args=(key,), daemon=True).start()
 
-        return JSONResponse({"ready": 0, "status": "generating_chunk"})
+        return compact_json({"ready": 0, "status": "generating_chunk"})
