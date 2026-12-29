@@ -6,7 +6,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt
 
-RUN mkdir -p /app/mc/plugins /app/plugin_src/fcg && \
+RUN mkdir -p /app/mc/plugins /app/plugin_src/fcg /app/plugin_build && \
     UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36" && \
     HOST="fill.papermc.io" && \
     BASE="https://${HOST}/v3/projects/paper" && \
@@ -20,8 +20,8 @@ COPY plugin.yml /app/plugin_src/plugin.yml
 COPY server.py /app/server.py
 
 RUN cd /app/mc && java -Dpaperclip.patchonly=true -jar paper.jar || true && \
-    API_JAR=$(find /app/mc -name "*.jar" | head -n 1) && \
-    javac -cp "$API_JAR" -d /app/plugin_build /app/plugin_src/fcg/ChunkBridge.java && \
+    CP=$(find /app/mc -name "*.jar" | tr '\n' ':') && \
+    javac -cp "$CP" -d /app/plugin_build /app/plugin_src/fcg/ChunkBridge.java && \
     cp /app/plugin_src/plugin.yml /app/plugin_build/plugin.yml && \
     jar cf /app/mc/plugins/ChunkBridge.jar -C /app/plugin_build .
 
