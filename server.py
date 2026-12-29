@@ -1,10 +1,99 @@
+package fcg;
+
+import com.sun.net.httpserver.HttpServer;
+import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
+import org.bukkit.World;
+import org.bukkit.plugin.java.JavaPlugin;
+
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.Callable;
+
+public class ChunkBridge extends JavaPlugin {
+    private HttpServer server;
+
+    @Override
+    public void onEnable() {
+        try {
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 8081), 0);
+            server.createContext("/raw", exchange -> {
+                try {
+                    Map<String, String> params = parseQuery(exchange.getRequestURI().getQuery());
+                    int cx = Integer.parseInt(params.getOrDefault("cx", "0"));
+                    int cz = Integer.parseInt(params.getOrDefault("cz", "0"));
+                    String dim = params.getOrDefault("dim", "overworld");
+
+                    String worldName = "world";
+                    if ("nether".equals(dim)) worldName = "world_nether";
+                    else if ("end".equals(dim)) worldName = "world_the_end";
+
+                    final String targetWorld = worldName;
+                    final int yStart = "overworld".equals(dim) ? -64 : 0;
+                    final int yHeight = "overworld".equals(dim) ? 192 : 128;
+
+                    String rawBlocks = Bukkit.getScheduler().callSyncMethod(this, (Callable<String>) () -> {
+                        World w = Bukkit.getWorld(targetWorld);
+                        if (w == null) return "ERR:world_null";
+                        Chunk chunk = w.getChunkAt(cx, cz);
+                        StringBuilder sb = new StringBuilder(16 * yHeight * 16 * 12);
+                        for (int x = 0; x < 16; x++) {
+                            for (int dy = 0; dy < yHeight; dy++) {
+                                int wy = yStart + dy;
+                                for (int z = 0; z < 16; z++) {
+                                    String id = chunk.getBlock(x, wy, z).getType().getKey().getKey();
+                                    sb.append(id).append('\n');
+                                }
+                            }
+                        }
+                        return sb.toString();
+                    }).get();
+
+                    byte[] bytes = rawBlocks.getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
+                    exchange.sendResponseHeaders(200, bytes.length);
+                    try (OutputStream os = exchange.getResponseBody()) {
+                        os.write(bytes);
+                    }
+                } catch (Exception e) {
+                    byte[] err = ("ERR:" + e.getMessage()).getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(500, err.length);
+                    try (OutputStream os = exchange.getResponseBody()) {
+                        os.write(err);
+                    }
+                }
+            });
+            server.start();
+            getLogger().info("ChunkBridge HTTP listener started on 127.0.0.1:8081");
+        } catch (Exception e) {
+            getLogger().severe("Failed to start ChunkBridge: " + e.getMessage());
+        }
+    }
+
+    @Override
+    public void onDisable() {
+        if (server != null) server.stop(0);
+    }
+
+    private Map<String, String> parseQuery(String q) {
+        Map<String, String> map = new HashMap<>();
+        if (q == null) return map;
+        for (String pair : q.split("&")) {
+            String[] kv = pair.split("=", 2);
+            if (kv.length == 2) map.put(kv[0], kv[1]);
+        }
+        return map;
+    }
+}
 from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
-import anvil
 import numpy as np
+import requests
 import subprocess
 import threading
-import traceback
 import shutil
 import time
 import os
@@ -31,10 +120,6 @@ def send_mc_cmd(cmd: str):
 
 def prepare_mc_files(seed: int):
     os.makedirs(MC_DIR, exist_ok=True)
-    jar_path = os.path.join(MC_DIR, "paper.jar")
-    if not os.path.exists(jar_path):
-        raise RuntimeError("paper.jar missing in /app/mc")
-
     with open(os.path.join(MC_DIR, "eula.txt"), "w", encoding="utf-8") as f:
         f.write("eula=true\n")
 
@@ -181,94 +266,20 @@ def greedy_mesh_3d(grid: np.ndarray) -> list:
 
     return regions
 
-def find_mca_file(dim: str, rx: int, rz: int) -> str:
-    target_name = f"r.{rx}.{rz}.mca"
-    for root, _, files in os.walk(MC_DIR):
-        if target_name in files:
-            full = os.path.join(root, target_name)
-            if dim == "nether" and ("nether" in root or "DIM-1" in root):
-                return full
-            if dim == "end" and ("end" in root or "DIM1" in root):
-                return full
-            if dim == "overworld" and "DIM" not in root and "nether" not in root and "end" not in root:
-                return full
-    return ""
-
 def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
-    dim_cmd = "minecraft:overworld"
-    y_start = -64
-    y_height = 192
-    bed_y = -64
+    y_height = 192 if dim == "overworld" else 128
+    resp = requests.get(f"http://127.0.0{cx}&cz={cz}&dim={dim}", timeout=30)
+    resp.raise_for_status()
+    txt = resp.text
+    if txt.startswith("ERR:"):
+        raise RuntimeError(txt)
 
-    if dim == "nether":
-        dim_cmd = "minecraft:the_nether"
-        y_start = 0
-        y_height = 128
-        bed_y = 0
-    elif dim == "end":
-        dim_cmd = "minecraft:the_end"
-        y_start = 0
-        y_height = 128
-        bed_y = 40
+    lines = txt.splitlines()
+    expected = 16 * y_height * 16
+    if len(lines) < expected:
+        raise RuntimeError(f"Incomplete chunk dump: {len(lines)}/{expected}")
 
-    wx = cx * 16 + 8
-    wz = cz * 16 + 8
-
-    send_mc_cmd(f"execute in {dim_cmd} run forceload add {wx} {wz}")
-    time.sleep(0.5)
-    if dim != "end":
-        send_mc_cmd(f"execute in {dim_cmd} run setblock {wx} {bed_y} {wz} bedrock")
-    else:
-        send_mc_cmd(f"execute in {dim_cmd} if block {wx} 40 {wz} air")
-    time.sleep(0.5)
-    send_mc_cmd(f"execute in {dim_cmd} run forceload remove {wx} {wz}")
-    time.sleep(0.3)
-    send_mc_cmd("save-all flush")
-    time.sleep(0.8)
-
-    rx = cx >> 5
-    rz = cz >> 5
-
-    chunk = None
-    last_err = "file_not_found"
-    found_path = ""
-    for attempt in range(30):
-        mca_path = find_mca_file(dim, rx, rz)
-        if mca_path:
-            found_path = mca_path
-            try:
-                region = anvil.Region.from_file(mca_path)
-                chunk = anvil.Chunk.from_region(region, cx & 31, cz & 31)
-                break
-            except Exception as ex:
-                last_err = str(ex)
-        if attempt in (5, 12, 20):
-            if dim != "end":
-                send_mc_cmd(f"execute in {dim_cmd} run setblock {wx} {bed_y} {wz} bedrock")
-            send_mc_cmd("save-all flush")
-        time.sleep(0.3)
-
-    if chunk is None:
-        all_mca = []
-        for root, _, files in os.walk(MC_DIR):
-            for fn in files:
-                if fn.endswith(".mca"):
-                    all_mca.append(os.path.join(root, fn))
-        logs_tail = " || ".join(boot_log_lines[-5:])
-        raise RuntimeError(f"Chunk {cx},{cz} ({found_path or 'no_mca'}): {last_err} | mca={all_mca} | log={logs_tail}")
-
-    grid = np.full((16, y_height, 16), "air", dtype=object)
-    for x in range(16):
-        for z in range(16):
-            for dy in range(y_height):
-                wy = y_start + dy
-                try:
-                    b = chunk.get_block(x, wy, z)
-                    if b is not None and b.id not in ("air", "cave_air", "void_air"):
-                        grid[x, dy, z] = b.id
-                except Exception:
-                    pass
-
+    grid = np.array(lines[:expected], dtype=object).reshape((16, y_height, 16))
     return greedy_mesh_3d(grid)
 
 def build_chunk_worker(key):
@@ -325,4 +336,3 @@ def get_chunk(
             threading.Thread(target=build_chunk_worker, args=(key,), daemon=True).start()
 
         return JSONResponse({"ready": 0, "status": "generating_chunk"})
-
