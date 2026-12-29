@@ -44,7 +44,7 @@ public class ChunkBridge extends JavaPlugin {
                             for (int dy = 0; dy < yHeight; dy++) {
                                 int wy = yStart + dy;
                                 for (int z = 0; z < 16; z++) {
-                                    String id = chunk.getBlock(x, wy, z).getBlockData().getMaterial().getKey().getKey();
+                                    String id = chunk.getBlock(x, wy, z).getType().name().toLowerCase();
                                     sb.append(id).append('\n');
                                 }
                             }
