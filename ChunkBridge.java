@@ -33,7 +33,7 @@ public class ChunkBridge extends JavaPlugin {
 
                     final String targetWorld = worldName;
                     final int yStart = "overworld".equals(dim) ? -64 : 0;
-                    final int yHeight = "overworld".equals(dim) ? 256 : 128;
+                    final int yHeight = "overworld".equals(dim) ? 320 : ("end".equals(dim) ? 256 : 128);
 
                     String rawBlocks = Bukkit.getScheduler().callSyncMethod(this, (Callable<String>) () -> {
                         World w = Bukkit.getWorld(targetWorld);
@@ -44,7 +44,7 @@ public class ChunkBridge extends JavaPlugin {
                             for (int dy = 0; dy < yHeight; dy++) {
                                 int wy = yStart + dy;
                                 for (int z = 0; z < 16; z++) {
-                                    String id = chunk.getBlock(x, wy, z).getType().name().toLowerCase();
+                                    String id = chunk.getBlock(x, wy, z).getType().getKey().getKey();
                                     sb.append(id).append('\n');
                                 }
                             }
@@ -67,7 +67,7 @@ public class ChunkBridge extends JavaPlugin {
                 }
             });
             server.start();
-            getLogger().info("ChunkBridge HTTP listener started on 127.0.0.1:8081");
+            getLogger().info("ChunkBridge 26.2 listener started on 127.0.0.1:8081");
         } catch (Exception e) {
             getLogger().severe("Failed to start ChunkBridge: " + e.getMessage());
         }
