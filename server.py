@@ -176,3 +176,163 @@ def boot_mc_background(seed: int):
         boot_error = str(e)
     finally:
         is_booting = False
+def greedy_mesh_3d(grid: np.ndarray):
+    sx, sy, sz = grid.shape
+    visited = np.zeros((sx, sy, sz), dtype=bool)
+    palette = []
+    pal_idx = {}
+    regions = []
+
+    for x in range(sx):
+        for y in range(sy):
+            for z in range(sz):
+                blk = grid[x, y, z]
+                if blk == "air" or visited[x, y, z]:
+                    continue
+
+                y2 = y
+                while y2 + 1 < sy and not visited[x, y2 + 1, z] and grid[x, y2 + 1, z] == blk:
+                    y2 += 1
+
+                z2 = z
+                while z2 + 1 < sz:
+                    if np.all(~visited[x, y : y2 + 1, z2 + 1]) and np.all(grid[x, y : y2 + 1, z2 + 1] == blk):
+                        z2 += 1
+                    else:
+                        break
+
+                x2 = x
+                while x2 + 1 < sx:
+                    if np.all(~visited[x2 + 1, y : y2 + 1, z : z2 + 1]) and np.all(
+                        grid[x2 + 1, y : y2 + 1, z : z2 + 1] == blk
+                    ):
+                        x2 += 1
+                    else:
+                        break
+
+                visited[x : x2 + 1, y : y2 + 1, z : z2 + 1] = True
+                if blk not in pal_idx:
+                    pal_idx[blk] = len(palette)
+                    palette.append(blk)
+                regions.append([pal_idx[blk], int(x), int(y + 1), int(z), int(x2), int(y2 + 1), int(z2)])
+
+    return palette, regions
+
+def split_into_pages(palette: list, regions: list, max_chars: int = 18500) -> list:
+    pal_overhead = len(json.dumps(palette, separators=(",", ":"))) + 120
+    if not regions:
+        return [[]]
+    pages = []
+    cur = []
+    cur_len = pal_overhead
+    for r in regions:
+        r_len = len(json.dumps(r, separators=(",", ":"))) + 1
+        if cur and cur_len + r_len > max_chars:
+            pages.append(cur)
+            cur = [r]
+            cur_len = pal_overhead + r_len
+        else:
+            cur.append(r)
+            cur_len += r_len
+    if cur:
+        pages.append(cur)
+    return pages
+
+def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
+    y_height = 320 if dim == "overworld" else (256 if dim == "end" else 128)
+    base_url = f"http://{BRIDGE_HOST}:{BRIDGE_PORT}/raw"
+    try:
+        resp = requests.get(base_url, params={"cx": cx, "cz": cz, "dim": dim}, timeout=30)
+        resp.raise_for_status()
+    except Exception as ex:
+        plug_logs = [l for l in boot_log_lines if "ChunkBridge" in l or "ERROR" in l or "Exception" in l]
+        raise RuntimeError(f"Bridge err: {ex} | logs: {' || '.join(plug_logs[-4:])}")
+
+    txt = resp.text
+    if txt.startswith("ERR:"):
+        raise RuntimeError(txt)
+
+    lines = txt.splitlines()
+    expected = 16 * y_height * 16
+    if len(lines) < expected:
+        raise RuntimeError(f"Incomplete chunk dump: {len(lines)}/{expected}")
+
+    clean_lines = []
+    for raw_b in lines[:expected]:
+        b = raw_b.strip()
+        if b in AIR_BLOCKS:
+            clean_lines.append("air")
+        else:
+            clean_lines.append(NORMALIZE_MAP.get(b, b))
+
+    grid = np.array(clean_lines, dtype=object).reshape((16, y_height, 16))
+    palette, regions = greedy_mesh_3d(grid)
+    pages = split_into_pages(palette, regions, max_chars=18500)
+    return palette, pages
+
+def build_chunk_worker(key):
+    cx, cz, seed, dim = key
+    try:
+        palette, pages = fetch_vanilla_chunk(cx, cz, seed, dim)
+        chunk_cache[key] = (palette, pages)
+    except Exception as e:
+        chunk_errors[key] = str(e)
+    finally:
+        chunk_jobs.pop(key, None)
+
+@app.get("/")
+def health():
+    return {
+        "status": "ok",
+        "booting": is_booting,
+        "seed": current_seed,
+        "error": boot_error,
+        "cached_chunks": len(chunk_cache),
+        "log": boot_log_lines[-20:],
+    }
+
+@app.get("/chunk")
+def get_chunk(
+    cx: int = Query(...),
+    cz: int = Query(...),
+    seed: int = Query(12345),
+    dim: str = Query("overworld"),
+    page: int = Query(0),
+):
+    global is_booting, boot_error
+    with lock:
+        ready = (mc_proc is not None and mc_proc.poll() is None and current_seed == seed and not is_booting)
+        if not ready:
+            if boot_error and not is_booting:
+                err_msg = boot_error
+                boot_error = None
+                return compact_json({"ready": -1, "status": "error", "error": err_msg})
+            if not is_booting:
+                is_booting = True
+                threading.Thread(target=boot_mc_background, args=(seed,), daemon=True).start()
+            return compact_json({"ready": 0, "status": "warming_up"})
+
+        key = (cx, cz, seed, dim)
+        if key in chunk_cache:
+            palette, pages = chunk_cache[key]
+            total = len(pages)
+            idx = max(0, min(page, total - 1))
+            return compact_json({
+                "ready": 1,
+                "cx": cx,
+                "cz": cz,
+                "page": idx,
+                "pages": total,
+                "palette": palette,
+                "regions": pages[idx],
+            })
+
+        if key in chunk_errors:
+            err = chunk_errors.pop(key)
+            return compact_json({"ready": -1, "status": "error", "error": err})
+
+        if key not in chunk_jobs:
+            chunk_jobs[key] = True
+            threading.Thread(target=build_chunk_worker, args=(key,), daemon=True).start()
+
+        return compact_json({"ready": 0, "status": "generating_chunk"})
