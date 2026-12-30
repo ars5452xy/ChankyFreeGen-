@@ -57,6 +57,7 @@ chunk_jobs = {}
 chunk_errors = {}
 lock = threading.Lock()
 
+
 def parse_mc_seed(raw_seed: str) -> int:
     s = (raw_seed or "").strip()
     if not s or s == "0":
@@ -71,14 +72,17 @@ def parse_mc_seed(raw_seed: str) -> int:
             h -= 0x100000000
         return h
 
+
 def compact_json(obj) -> Response:
     raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
     return Response(content=raw, media_type="application/json")
+
 
 def send_mc_cmd(cmd: str):
     if mc_proc is not None and mc_proc.poll() is None and mc_proc.stdin is not None:
         mc_proc.stdin.write(cmd + "\n")
         mc_proc.stdin.flush()
+
 
 def prepare_mc_files():
     os.makedirs(MC_DIR, exist_ok=True)
@@ -96,6 +100,7 @@ def prepare_mc_files():
         "online-mode=false\n"
         "spawn-protection=0\n"
         "allow-nether=false\n"
+        "max-tick-time=-1\n"
         "pause-when-empty-seconds=-1\n"
     )
     with open(os.path.join(MC_DIR, "server.properties"), "w", encoding="utf-8") as f:
@@ -103,6 +108,7 @@ def prepare_mc_files():
 
     with open(os.path.join(MC_DIR, "bukkit.yml"), "w", encoding="utf-8") as f:
         f.write("settings:\n  allow-end: false\n")
+
 
 def stop_mc():
     global mc_proc
@@ -113,6 +119,7 @@ def stop_mc():
         except Exception:
             mc_proc.kill()
     mc_proc = None
+
 
 def drain_stdout(proc):
     global boot_log_lines
@@ -128,6 +135,7 @@ def drain_stdout(proc):
                 time.sleep(0.1)
     except Exception:
         pass
+
 
 def boot_mc_background():
     global mc_proc, is_booting, boot_error, boot_log_lines
@@ -186,6 +194,7 @@ def boot_mc_background():
     finally:
         is_booting = False
 
+
 @app.on_event("startup")
 def on_startup():
     global is_booting
@@ -242,6 +251,7 @@ def greedy_mesh_3d_fast(grid: np.ndarray, raw_palette: list):
 
     return out_palette, regions
 
+
 def split_into_pages(palette: list, regions: list, max_chars: int = 18500) -> list:
     pal_overhead = len(json.dumps(palette, separators=(",", ":"))) + 120
     if not regions:
@@ -262,11 +272,12 @@ def split_into_pages(palette: list, regions: list, max_chars: int = 18500) -> li
         pages.append(cur)
     return pages
 
+
 def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     y_height = 320 if dim == "overworld" else (256 if dim == "end" else 128)
     target = "http://" + BRIDGE_HOST + ":" + str(BRIDGE_PORT) + "/rawbin"
     try:
-        resp = requests.get(target, params={"cx": cx, "cz": cz, "seed": seed, "dim": dim}, timeout=30)
+        resp = requests.get(target, params={"cx": cx, "cz": cz, "seed": seed, "dim": dim}, timeout=90)
         resp.raise_for_status()
     except Exception as ex:
         plug_logs = [l for l in boot_log_lines if "ChunkBridge" in l or "ERROR" in l or "Exception" in l or "failed" in l]
@@ -283,12 +294,25 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     for _ in range(pal_count):
         slen = struct.unpack_from(">H", buf, offset)[0]
         offset += 2
-        bname = buf[offset : offset + slen].decode("utf-8")
+        full_str = buf[offset : offset + slen].decode("utf-8")
         offset += slen
-        if bname in AIR_BLOCKS:
+        if "[" in full_str:
+            bname, state_part = full_str.split("[", 1)
+            bname = NORMALIZE_MAP.get(bname, bname)
+            clean_props = [p for p in state_part[:-1].split(",") if not p.startswith("waterlogged=")]
+            if clean_props:
+                full_str = f"{bname}[{','.join(clean_props)}]"
+            else:
+                full_str = bname
+        else:
+            full_str = NORMALIZE_MAP.get(full_str, full_str)
+
+        base_only = full_str.split("[", 1)[0]
+        if base_only in AIR_BLOCKS:
             raw_palette.append("air")
         else:
-            raw_palette.append(NORMALIZE_MAP.get(bname, bname))
+            raw_palette.append(full_str)
+
     expected = 16 * y_height * 16
     voxels = np.frombuffer(buf, dtype=">u2", count=expected, offset=offset).copy()
     for idx, bname in enumerate(raw_palette):
@@ -300,12 +324,14 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     pages = split_into_pages(palette, regions, max_chars=18500)
     return palette, pages
 
+
 def prefetch_neighbors(cx: int, cz: int, seed: int, dim: str):
-    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+    for dx, dz in ((1, 0), (0, 1)):
         nkey = (cx + dx, cz + dz, seed, dim)
         if nkey not in chunk_cache and nkey not in chunk_jobs and len(chunk_cache) < 250:
             chunk_jobs[nkey] = True
             threading.Thread(target=build_chunk_worker, args=(nkey, False), daemon=True).start()
+
 
 def build_chunk_worker(key, do_prefetch: bool = True):
     cx, cz, seed, dim = key
@@ -319,6 +345,7 @@ def build_chunk_worker(key, do_prefetch: bool = True):
     finally:
         chunk_jobs.pop(key, None)
 
+
 @app.get("/")
 def health():
     return {
@@ -328,6 +355,7 @@ def health():
         "cached_chunks": len(chunk_cache),
         "log": boot_log_lines[-20:],
     }
+
 
 @app.get("/chunk")
 def get_chunk(
