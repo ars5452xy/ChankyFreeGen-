@@ -135,7 +135,6 @@ public class ChunkBridge extends JavaPlugin {
         WorldCreator wc = new WorldCreator(wName);
         wc.seed(seed);
         wc.environment(env);
-        wc.keepSpawnInMemory(false);
         World created = wc.createWorld();
         if (created != null) {
             created.setAutoSave(false);
