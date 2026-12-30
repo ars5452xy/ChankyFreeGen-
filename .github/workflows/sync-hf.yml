@@ -9,4 +9,4 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: git push --force https://${{ secrets.hf_FailedCode }}:${{ secrets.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 }}@huggingface.co/spaces/${{ secrets.HF_USERNAME }}/ИМЯ_ТВОЕГО_SPACE main
+      - run: git push --force https://${{ secrets.hf_FailedCode }}:${{ secrets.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 }}@huggingface.co/spaces/${{ secrets.HF_USERNAME }}/Gen48723993Free-api main
