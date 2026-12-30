@@ -48,7 +48,6 @@ NORMALIZE_MAP = {
 }
 
 mc_proc = None
-current_seed = None
 is_booting = False
 boot_error = None
 boot_log_lines = []
@@ -57,7 +56,6 @@ chunk_cache = {}
 chunk_jobs = {}
 chunk_errors = {}
 lock = threading.Lock()
-
 
 def parse_mc_seed(raw_seed: str) -> int:
     s = (raw_seed or "").strip()
@@ -73,19 +71,16 @@ def parse_mc_seed(raw_seed: str) -> int:
             h -= 0x100000000
         return h
 
-
 def compact_json(obj) -> Response:
     raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
     return Response(content=raw, media_type="application/json")
-
 
 def send_mc_cmd(cmd: str):
     if mc_proc is not None and mc_proc.poll() is None and mc_proc.stdin is not None:
         mc_proc.stdin.write(cmd + "\n")
         mc_proc.stdin.flush()
 
-
-def prepare_mc_files(seed: int):
+def prepare_mc_files():
     os.makedirs(MC_DIR, exist_ok=True)
     with open(os.path.join(MC_DIR, "eula.txt"), "w", encoding="utf-8") as f:
         f.write("eula=true\n")
@@ -93,21 +88,21 @@ def prepare_mc_files(seed: int):
     props = (
         "server-port=25565\n"
         "level-name=world\n"
-        f"level-seed={seed}\n"
+        "level-seed=12345\n"
+        "spawn-chunk-size=0\n"
         "view-distance=2\n"
         "simulation-distance=2\n"
         "max-players=1\n"
         "online-mode=false\n"
         "spawn-protection=0\n"
-        "allow-nether=true\n"
+        "allow-nether=false\n"
         "pause-when-empty-seconds=-1\n"
     )
     with open(os.path.join(MC_DIR, "server.properties"), "w", encoding="utf-8") as f:
         f.write(props)
 
     with open(os.path.join(MC_DIR, "bukkit.yml"), "w", encoding="utf-8") as f:
-        f.write("settings:\n  allow-end: true\n")
-
+        f.write("settings:\n  allow-end: false\n")
 
 def stop_mc():
     global mc_proc
@@ -118,7 +113,6 @@ def stop_mc():
         except Exception:
             mc_proc.kill()
     mc_proc = None
-
 
 def drain_stdout(proc):
     global boot_log_lines
@@ -135,30 +129,23 @@ def drain_stdout(proc):
     except Exception:
         pass
 
-
-def boot_mc_background(seed: int):
-    global mc_proc, current_seed, is_booting, boot_error, boot_log_lines, chunk_cache, chunk_jobs, chunk_errors
+def boot_mc_background():
+    global mc_proc, is_booting, boot_error, boot_log_lines
     try:
         stop_mc()
         boot_log_lines = []
-        chunk_cache.clear()
-        chunk_jobs.clear()
-        chunk_errors.clear()
+        if os.path.exists(MC_DIR):
+            for entry in os.listdir(MC_DIR):
+                if entry.startswith("fcg_") or entry in ("world", "world_nether", "world_the_end"):
+                    shutil.rmtree(os.path.join(MC_DIR, entry), ignore_errors=True)
 
-        if current_seed != seed:
-            for folder in ("world", "world_nether", "world_the_end"):
-                p = os.path.join(MC_DIR, folder)
-                if os.path.exists(p):
-                    shutil.rmtree(p, ignore_errors=True)
-            current_seed = seed
-
-        prepare_mc_files(seed)
+        prepare_mc_files()
 
         mc_proc = subprocess.Popen(
             [
                 "java",
                 "-Xms900M",
-                "-Xmx1400M",
+                "-Xmx1450M",
                 "-XX:+UseG1GC",
                 "-XX:MaxGCPauseMillis=50",
                 "-jar",
@@ -198,6 +185,14 @@ def boot_mc_background(seed: int):
         boot_error = str(e)
     finally:
         is_booting = False
+
+@app.on_event("startup")
+def on_startup():
+    global is_booting
+    with lock:
+        if not is_booting and (mc_proc is None or mc_proc.poll() is not None):
+            is_booting = True
+            threading.Thread(target=boot_mc_background, daemon=True).start()
 def greedy_mesh_3d_fast(grid: np.ndarray, raw_palette: list):
     sx, sy, sz = grid.shape
     non_air_y = np.where(np.any(grid != 0, axis=(0, 2)))[0]
@@ -247,7 +242,6 @@ def greedy_mesh_3d_fast(grid: np.ndarray, raw_palette: list):
 
     return out_palette, regions
 
-
 def split_into_pages(palette: list, regions: list, max_chars: int = 18500) -> list:
     pal_overhead = len(json.dumps(palette, separators=(",", ":"))) + 120
     if not regions:
@@ -268,12 +262,11 @@ def split_into_pages(palette: list, regions: list, max_chars: int = 18500) -> li
         pages.append(cur)
     return pages
 
-
 def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     y_height = 320 if dim == "overworld" else (256 if dim == "end" else 128)
     target = "http://" + BRIDGE_HOST + ":" + str(BRIDGE_PORT) + "/rawbin"
     try:
-        resp = requests.get(target, params={"cx": cx, "cz": cz, "dim": dim}, timeout=30)
+        resp = requests.get(target, params={"cx": cx, "cz": cz, "seed": seed, "dim": dim}, timeout=30)
         resp.raise_for_status()
     except Exception as ex:
         plug_logs = [l for l in boot_log_lines if "ChunkBridge" in l or "ERROR" in l or "Exception" in l or "failed" in l]
@@ -308,14 +301,12 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     pages = split_into_pages(palette, regions, max_chars=18500)
     return palette, pages
 
-
 def prefetch_neighbors(cx: int, cz: int, seed: int, dim: str):
     for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
         nkey = (cx + dx, cz + dz, seed, dim)
         if nkey not in chunk_cache and nkey not in chunk_jobs and len(chunk_cache) < 250:
             chunk_jobs[nkey] = True
             threading.Thread(target=build_chunk_worker, args=(nkey, False), daemon=True).start()
-
 
 def build_chunk_worker(key, do_prefetch: bool = True):
     cx, cz, seed, dim = key
@@ -329,18 +320,15 @@ def build_chunk_worker(key, do_prefetch: bool = True):
     finally:
         chunk_jobs.pop(key, None)
 
-
 @app.get("/")
 def health():
     return {
         "status": "ok",
         "booting": is_booting,
-        "seed": current_seed,
         "error": boot_error,
         "cached_chunks": len(chunk_cache),
         "log": boot_log_lines[-20:],
     }
-
 
 @app.get("/chunk")
 def get_chunk(
@@ -353,7 +341,7 @@ def get_chunk(
     global is_booting, boot_error
     num_seed = parse_mc_seed(seed)
     with lock:
-        ready = (mc_proc is not None and mc_proc.poll() is None and current_seed == num_seed and not is_booting)
+        ready = (mc_proc is not None and mc_proc.poll() is None and not is_booting)
         if not ready:
             if boot_error and not is_booting:
                 err_msg = boot_error
@@ -361,7 +349,7 @@ def get_chunk(
                 return compact_json({"ready": -1, "status": "error", "error": err_msg})
             if not is_booting:
                 is_booting = True
-                threading.Thread(target=boot_mc_background, args=(num_seed,), daemon=True).start()
+                threading.Thread(target=boot_mc_background, daemon=True).start()
             return compact_json({"ready": 0, "status": "warming_up"})
 
         key = (cx, cz, num_seed, dim)
