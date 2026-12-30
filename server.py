@@ -4,6 +4,7 @@ import numpy as np
 import requests
 import subprocess
 import threading
+import struct
 import shutil
 import json
 import time
@@ -57,9 +58,10 @@ chunk_jobs = {}
 chunk_errors = {}
 lock = threading.Lock()
 
+
 def parse_mc_seed(raw_seed: str) -> int:
     s = (raw_seed or "").strip()
-    if not s:
+    if not s or s == "0":
         return 12345
     try:
         return int(s)
@@ -71,14 +73,17 @@ def parse_mc_seed(raw_seed: str) -> int:
             h -= 0x100000000
         return h
 
+
 def compact_json(obj) -> Response:
     raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
     return Response(content=raw, media_type="application/json")
+
 
 def send_mc_cmd(cmd: str):
     if mc_proc is not None and mc_proc.poll() is None and mc_proc.stdin is not None:
         mc_proc.stdin.write(cmd + "\n")
         mc_proc.stdin.flush()
+
 
 def prepare_mc_files(seed: int):
     os.makedirs(MC_DIR, exist_ok=True)
@@ -103,6 +108,7 @@ def prepare_mc_files(seed: int):
     with open(os.path.join(MC_DIR, "bukkit.yml"), "w", encoding="utf-8") as f:
         f.write("settings:\n  allow-end: true\n")
 
+
 def stop_mc():
     global mc_proc
     if mc_proc is not None and mc_proc.poll() is None:
@@ -112,6 +118,7 @@ def stop_mc():
         except Exception:
             mc_proc.kill()
     mc_proc = None
+
 
 def drain_stdout(proc):
     global boot_log_lines
@@ -127,6 +134,7 @@ def drain_stdout(proc):
                 time.sleep(0.1)
     except Exception:
         pass
+
 
 def boot_mc_background(seed: int):
     global mc_proc, current_seed, is_booting, boot_error, boot_log_lines, chunk_cache, chunk_jobs, chunk_errors
@@ -190,47 +198,55 @@ def boot_mc_background(seed: int):
         boot_error = str(e)
     finally:
         is_booting = False
-def greedy_mesh_3d(grid: np.ndarray):
+def greedy_mesh_3d_fast(grid: np.ndarray, raw_palette: list):
     sx, sy, sz = grid.shape
-    visited = np.zeros((sx, sy, sz), dtype=bool)
-    palette = []
-    pal_idx = {}
+    non_air_y = np.where(np.any(grid != 0, axis=(0, 2)))[0]
+    if len(non_air_y) == 0:
+        return [], []
+    y_min = int(non_air_y[0])
+    y_max = int(non_air_y[-1]) + 1
+
+    visited = np.zeros((sx, y_max, sz), dtype=bool)
+    out_palette = []
+    out_pal_idx = {}
     regions = []
 
     for x in range(sx):
-        for y in range(sy):
+        for y in range(y_min, y_max):
             for z in range(sz):
-                blk = grid[x, y, z]
-                if blk == "air" or visited[x, y, z]:
+                pid = int(grid[x, y, z])
+                if pid == 0 or visited[x, y, z]:
                     continue
 
                 y2 = y
-                while y2 + 1 < sy and not visited[x, y2 + 1, z] and grid[x, y2 + 1, z] == blk:
+                while y2 + 1 < y_max and not visited[x, y2 + 1, z] and grid[x, y2 + 1, z] == pid:
                     y2 += 1
 
                 z2 = z
                 while z2 + 1 < sz:
-                    if np.all(~visited[x, y : y2 + 1, z2 + 1]) and np.all(grid[x, y : y2 + 1, z2 + 1] == blk):
+                    if not np.any(visited[x, y : y2 + 1, z2 + 1]) and np.all(grid[x, y : y2 + 1, z2 + 1] == pid):
                         z2 += 1
                     else:
                         break
 
                 x2 = x
                 while x2 + 1 < sx:
-                    if np.all(~visited[x2 + 1, y : y2 + 1, z : z2 + 1]) and np.all(
-                        grid[x2 + 1, y : y2 + 1, z : z2 + 1] == blk
+                    if not np.any(visited[x2 + 1, y : y2 + 1, z : z2 + 1]) and np.all(
+                        grid[x2 + 1, y : y2 + 1, z : z2 + 1] == pid
                     ):
                         x2 += 1
                     else:
                         break
 
                 visited[x : x2 + 1, y : y2 + 1, z : z2 + 1] = True
-                if blk not in pal_idx:
-                    pal_idx[blk] = len(palette)
-                    palette.append(blk)
-                regions.append([pal_idx[blk], int(x), int(y + 1), int(z), int(x2), int(y2 + 1), int(z2)])
+                bname = raw_palette[pid]
+                if bname not in out_pal_idx:
+                    out_pal_idx[bname] = len(out_palette)
+                    out_palette.append(bname)
+                regions.append([out_pal_idx[bname], int(x), int(y + 1), int(z), int(x2), int(y2 + 1), int(z2)])
 
-    return palette, regions
+    return out_palette, regions
+
 
 def split_into_pages(palette: list, regions: list, max_chars: int = 18500) -> list:
     pal_overhead = len(json.dumps(palette, separators=(",", ":"))) + 120
@@ -252,9 +268,10 @@ def split_into_pages(palette: list, regions: list, max_chars: int = 18500) -> li
         pages.append(cur)
     return pages
 
+
 def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
     y_height = 320 if dim == "overworld" else (256 if dim == "end" else 128)
-    target = "http://" + BRIDGE_HOST + ":" + str(BRIDGE_PORT) + "/raw"
+    target = "http://" + BRIDGE_HOST + ":" + str(BRIDGE_PORT) + "/rawbin"
     try:
         resp = requests.get(target, params={"cx": cx, "cz": cz, "dim": dim}, timeout=30)
         resp.raise_for_status()
@@ -262,37 +279,56 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
         plug_logs = [l for l in boot_log_lines if "ChunkBridge" in l or "ERROR" in l or "Exception" in l or "failed" in l]
         raise RuntimeError(f"Bridge err: {ex} | logs: {' || '.join(plug_logs[-5:])}")
 
-    txt = resp.text
-    if txt.startswith("ERR:"):
-        raise RuntimeError(txt)
+    buf = resp.content
+    if buf.startswith(b"ERR:"):
+        raise RuntimeError(buf.decode("utf-8", errors="replace"))
 
-    lines = txt.splitlines()
-    expected = 16 * y_height * 16
-    if len(lines) < expected:
-        raise RuntimeError(f"Incomplete chunk dump: {len(lines)}/{expected}")
-
-    clean_lines = []
-    for raw_b in lines[:expected]:
-        b = raw_b.strip()
-        if b in AIR_BLOCKS:
-            clean_lines.append("air")
+    offset = 0
+    pal_count = struct.unpack_from(">H", buf, offset)[0]
+    offset += 2
+    raw_palette = []
+    for _ in range(pal_count):
+        slen = struct.unpack_from(">H", buf, offset)[0]
+        offset += 2
+        bname = buf[offset : offset + slen].decode("utf-8")
+        offset += slen
+        if bname in AIR_BLOCKS:
+            raw_palette.append("air")
         else:
-            clean_lines.append(NORMALIZE_MAP.get(b, b))
+            raw_palette.append(NORMALIZE_MAP.get(bname, bname))
 
-    grid = np.array(clean_lines, dtype=object).reshape((16, y_height, 16))
-    palette, regions = greedy_mesh_3d(grid)
+    expected = 16 * y_height * 16
+    voxels = np.frombuffer(buf, dtype=np.uint8, count=expected, offset=offset).copy()
+    for idx, bname in enumerate(raw_palette):
+        if bname == "air" and idx != 0:
+            voxels[voxels == idx] = 0
+
+    grid = voxels.reshape((16, y_height, 16))
+    palette, regions = greedy_mesh_3d_fast(grid, raw_palette)
     pages = split_into_pages(palette, regions, max_chars=18500)
     return palette, pages
 
-def build_chunk_worker(key):
+
+def prefetch_neighbors(cx: int, cz: int, seed: int, dim: str):
+    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        nkey = (cx + dx, cz + dz, seed, dim)
+        if nkey not in chunk_cache and nkey not in chunk_jobs and len(chunk_cache) < 250:
+            chunk_jobs[nkey] = True
+            threading.Thread(target=build_chunk_worker, args=(nkey, False), daemon=True).start()
+
+
+def build_chunk_worker(key, do_prefetch: bool = True):
     cx, cz, seed, dim = key
     try:
         palette, pages = fetch_vanilla_chunk(cx, cz, seed, dim)
         chunk_cache[key] = (palette, pages)
+        if do_prefetch:
+            prefetch_neighbors(cx, cz, seed, dim)
     except Exception as e:
         chunk_errors[key] = str(e)
     finally:
         chunk_jobs.pop(key, None)
+
 
 @app.get("/")
 def health():
@@ -304,6 +340,7 @@ def health():
         "cached_chunks": len(chunk_cache),
         "log": boot_log_lines[-20:],
     }
+
 
 @app.get("/chunk")
 def get_chunk(
@@ -332,6 +369,8 @@ def get_chunk(
             palette, pages = chunk_cache[key]
             total = len(pages)
             idx = max(0, min(page, total - 1))
+            if page == 0:
+                prefetch_neighbors(cx, cz, num_seed, dim)
             return compact_json({
                 "ready": 1,
                 "cx": cx,
@@ -348,6 +387,6 @@ def get_chunk(
 
         if key not in chunk_jobs:
             chunk_jobs[key] = True
-            threading.Thread(target=build_chunk_worker, args=(key,), daemon=True).start()
+            threading.Thread(target=build_chunk_worker, args=(key, True), daemon=True).start()
 
         return compact_json({"ready": 0, "status": "generating_chunk"})
