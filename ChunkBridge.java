@@ -50,9 +50,7 @@ public class ChunkBridge extends JavaPlugin {
                     }).get(60, TimeUnit.SECONDS);
 
                     Chunk chunk = chunkFuture.get(75, TimeUnit.SECONDS);
-                    if (chunk == null) {
-                        throw new RuntimeException("world_null");
-                    }
+                    if (chunk == null) throw new RuntimeException("world_null");
 
                     byte[] payload = Bukkit.getScheduler().callSyncMethod(this, (Callable<byte[]>) () -> {
                         List<String> palette = new ArrayList<>();
@@ -66,15 +64,20 @@ public class ChunkBridge extends JavaPlugin {
                             for (int dy = 0; dy < yHeight; dy++) {
                                 int wy = yStart + dy;
                                 for (int z = 0; z < 16; z++) {
-                                    String id = chunk.getBlock(x, wy, z).getType().getKey().getKey();
-                                    if ("air".equals(id) || "cave_air".equals(id) || "void_air".equals(id) || "structure_void".equals(id) || "light".equals(id)) {
+                                    String raw = chunk.getBlock(x, wy, z).getBlockData().getAsString(true);
+                                    if (raw.startsWith("minecraft:")) raw = raw.substring(10);
+                                    String baseId = raw;
+                                    int br = raw.indexOf('[');
+                                    if (br != -1) baseId = raw.substring(0, br);
+
+                                    if ("air".equals(baseId) || "cave_air".equals(baseId) || "void_air".equals(baseId) || "structure_void".equals(baseId) || "light".equals(baseId)) {
                                         voxels[idx++] = 0;
                                     } else {
-                                        Integer pid = palMap.get(id);
+                                        Integer pid = palMap.get(raw);
                                         if (pid == null) {
                                             pid = palette.size();
-                                            palette.add(id);
-                                            palMap.put(id, pid);
+                                            palette.add(raw);
+                                            palMap.put(raw, pid);
                                         }
                                         voxels[idx++] = pid.shortValue();
                                     }
@@ -82,7 +85,7 @@ public class ChunkBridge extends JavaPlugin {
                             }
                         }
 
-                        ByteArrayOutputStream baos = new ByteArrayOutputStream(voxels.length * 2 + 1024);
+                        ByteArrayOutputStream baos = new ByteArrayOutputStream(voxels.length * 2 + 2048);
                         DataOutputStream dos = new DataOutputStream(baos);
                         dos.writeShort(palette.size());
                         for (String p : palette) {
@@ -90,32 +93,25 @@ public class ChunkBridge extends JavaPlugin {
                             dos.writeShort(pb.length);
                             dos.write(pb);
                         }
-                        for (short v : voxels) {
-                            dos.writeShort(v);
-                        }
+                        for (short v : voxels) dos.writeShort(v);
                         dos.flush();
                         return baos.toByteArray();
                     }).get(30, TimeUnit.SECONDS);
 
                     exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
                     exchange.sendResponseHeaders(200, payload.length);
-                    try (OutputStream os = exchange.getResponseBody()) {
-                        os.write(payload);
-                    }
+                    try (OutputStream os = exchange.getResponseBody()) { os.write(payload); }
                 } catch (Exception e) {
                     byte[] err = ("ERR:" + e.toString()).getBytes(StandardCharsets.UTF_8);
                     exchange.sendResponseHeaders(500, err.length);
-                    try (OutputStream os = exchange.getResponseBody()) {
-                        os.write(err);
-                    }
+                    try (OutputStream os = exchange.getResponseBody()) { os.write(err); }
                 }
             });
             server.setExecutor(Executors.newFixedThreadPool(4));
             server.start();
-            getLogger().info("ChunkBridge 16-bit listener started on port 8081");
+            getLogger().info("ChunkBridge BlockData listener started on port 8081");
         } catch (Throwable e) {
             getLogger().severe("ChunkBridge startup failed: " + e.toString());
-            e.printStackTrace();
         }
     }
 
@@ -129,16 +125,12 @@ public class ChunkBridge extends JavaPlugin {
                 loadedWorlds.addLast(wName);
                 return existing;
             }
-
             while (loadedWorlds.size() >= 3) {
                 String oldest = loadedWorlds.removeFirst();
                 World oldW = Bukkit.getWorld(oldest);
-                if (oldW != null) {
-                    Bukkit.unloadWorld(oldW, false);
-                }
+                if (oldW != null) Bukkit.unloadWorld(oldW, false);
                 deleteDir(new File(Bukkit.getWorldContainer(), oldest));
             }
-
             World.Environment env = World.Environment.NORMAL;
             if ("nether".equals(dim)) env = World.Environment.NETHER;
             else if ("end".equals(dim)) env = World.Environment.THE_END;
@@ -168,9 +160,7 @@ public class ChunkBridge extends JavaPlugin {
     }
 
     @Override
-    public void onDisable() {
-        if (server != null) server.stop(0);
-    }
+    public void onDisable() { if (server != null) server.stop(0); }
 
     private Map<String, String> parseQuery(String q) {
         Map<String, String> map = new HashMap<>();
