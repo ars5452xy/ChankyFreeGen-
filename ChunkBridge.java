@@ -4,21 +4,25 @@ import com.sun.net.httpserver.HttpServer;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.World;
+import org.bukkit.WorldCreator;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
+import java.io.File;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 
 public class ChunkBridge extends JavaPlugin {
     private HttpServer server;
+    private final LinkedList<String> loadedWorlds = new LinkedList<>();
 
     @Override
     public void onEnable() {
@@ -29,18 +33,14 @@ public class ChunkBridge extends JavaPlugin {
                     Map<String, String> params = parseQuery(exchange.getRequestURI().getQuery());
                     int cx = Integer.parseInt(params.getOrDefault("cx", "0"));
                     int cz = Integer.parseInt(params.getOrDefault("cz", "0"));
+                    long seed = Long.parseLong(params.getOrDefault("seed", "12345"));
                     String dim = params.getOrDefault("dim", "overworld");
 
-                    String worldName = "world";
-                    if ("nether".equals(dim)) worldName = "world_nether";
-                    else if ("end".equals(dim)) worldName = "world_the_end";
-
-                    final String targetWorld = worldName;
                     final int yStart = "overworld".equals(dim) ? -64 : 0;
                     final int yHeight = "overworld".equals(dim) ? 320 : ("end".equals(dim) ? 256 : 128);
 
                     byte[] payload = Bukkit.getScheduler().callSyncMethod(this, (Callable<byte[]>) () -> {
-                        World w = Bukkit.getWorld(targetWorld);
+                        World w = getOrCreateSeedWorld(seed, dim);
                         if (w == null) return "ERR:world_null".getBytes(StandardCharsets.UTF_8);
                         Chunk chunk = w.getChunkAt(cx, cz);
 
@@ -102,11 +102,58 @@ public class ChunkBridge extends JavaPlugin {
             });
             server.setExecutor(null);
             server.start();
-            getLogger().info("ChunkBridge binary listener started on port 8081");
+            getLogger().info("ChunkBridge fast WorldCreator listener started on port 8081");
         } catch (Throwable e) {
             getLogger().severe("ChunkBridge startup failed: " + e.toString());
             e.printStackTrace();
         }
+    }
+
+    private World getOrCreateSeedWorld(long seed, String dim) {
+        String safeSeed = String.valueOf(seed).replace("-", "m");
+        String wName = "fcg_" + safeSeed + "_" + dim;
+        World existing = Bukkit.getWorld(wName);
+        if (existing != null) {
+            loadedWorlds.remove(wName);
+            loadedWorlds.addLast(wName);
+            return existing;
+        }
+
+        while (loadedWorlds.size() >= 4) {
+            String oldest = loadedWorlds.removeFirst();
+            World oldW = Bukkit.getWorld(oldest);
+            if (oldW != null) {
+                Bukkit.unloadWorld(oldW, false);
+            }
+            deleteDir(new File(Bukkit.getWorldContainer(), oldest));
+        }
+
+        World.Environment env = World.Environment.NORMAL;
+        if ("nether".equals(dim)) env = World.Environment.NETHER;
+        else if ("end".equals(dim)) env = World.Environment.THE_END;
+
+        WorldCreator wc = new WorldCreator(wName);
+        wc.seed(seed);
+        wc.environment(env);
+        wc.keepSpawnInMemory(false);
+        World created = wc.createWorld();
+        if (created != null) {
+            created.setAutoSave(false);
+            loadedWorlds.addLast(wName);
+        }
+        return created;
+    }
+
+    private void deleteDir(File dir) {
+        if (dir == null || !dir.exists()) return;
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f.isDirectory()) deleteDir(f);
+                else f.delete();
+            }
+        }
+        dir.delete();
     }
 
     @Override
