@@ -289,9 +289,8 @@ def fetch_vanilla_chunk(cx: int, cz: int, seed: int, dim: str):
             raw_palette.append("air")
         else:
             raw_palette.append(NORMALIZE_MAP.get(bname, bname))
-
     expected = 16 * y_height * 16
-    voxels = np.frombuffer(buf, dtype=np.uint8, count=expected, offset=offset).copy()
+    voxels = np.frombuffer(buf, dtype=">u2", count=expected, offset=offset).copy()
     for idx, bname in enumerate(raw_palette):
         if bname == "air" and idx != 0:
             voxels[voxels == idx] = 0
