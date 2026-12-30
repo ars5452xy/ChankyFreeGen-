@@ -60,32 +60,29 @@ public class ChunkBridge extends JavaPlugin {
                         palette.add("air");
                         palMap.put("air", 0);
 
-                        byte[] voxels = new byte[16 * yHeight * 16];
+                        short[] voxels = new short[16 * yHeight * 16];
                         int idx = 0;
                         for (int x = 0; x < 16; x++) {
                             for (int dy = 0; dy < yHeight; dy++) {
                                 int wy = yStart + dy;
                                 for (int z = 0; z < 16; z++) {
                                     String id = chunk.getBlock(x, wy, z).getType().getKey().getKey();
-                                    if ("cave_air".equals(id) || "void_air".equals(id)) {
+                                    if ("air".equals(id) || "cave_air".equals(id) || "void_air".equals(id) || "structure_void".equals(id) || "light".equals(id)) {
                                         voxels[idx++] = 0;
                                     } else {
                                         Integer pid = palMap.get(id);
                                         if (pid == null) {
                                             pid = palette.size();
-                                            if (pid > 254) pid = 1;
-                                            else {
-                                                palette.add(id);
-                                                palMap.put(id, pid);
-                                            }
+                                            palette.add(id);
+                                            palMap.put(id, pid);
                                         }
-                                        voxels[idx++] = pid.byteValue();
+                                        voxels[idx++] = pid.shortValue();
                                     }
                                 }
                             }
                         }
 
-                        ByteArrayOutputStream baos = new ByteArrayOutputStream(voxels.length + 512);
+                        ByteArrayOutputStream baos = new ByteArrayOutputStream(voxels.length * 2 + 1024);
                         DataOutputStream dos = new DataOutputStream(baos);
                         dos.writeShort(palette.size());
                         for (String p : palette) {
@@ -93,7 +90,9 @@ public class ChunkBridge extends JavaPlugin {
                             dos.writeShort(pb.length);
                             dos.write(pb);
                         }
-                        dos.write(voxels);
+                        for (short v : voxels) {
+                            dos.writeShort(v);
+                        }
                         dos.flush();
                         return baos.toByteArray();
                     }).get(30, TimeUnit.SECONDS);
@@ -113,7 +112,7 @@ public class ChunkBridge extends JavaPlugin {
             });
             server.setExecutor(Executors.newFixedThreadPool(4));
             server.start();
-            getLogger().info("ChunkBridge async listener started on port 8081");
+            getLogger().info("ChunkBridge 16-bit listener started on port 8081");
         } catch (Throwable e) {
             getLogger().severe("ChunkBridge startup failed: " + e.toString());
             e.printStackTrace();
