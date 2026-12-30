@@ -19,10 +19,14 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public class ChunkBridge extends JavaPlugin {
     private HttpServer server;
     private final LinkedList<String> loadedWorlds = new LinkedList<>();
+    private final Object worldLock = new Object();
 
     @Override
     public void onEnable() {
@@ -39,11 +43,18 @@ public class ChunkBridge extends JavaPlugin {
                     final int yStart = "overworld".equals(dim) ? -64 : 0;
                     final int yHeight = "overworld".equals(dim) ? 320 : ("end".equals(dim) ? 256 : 128);
 
-                    byte[] payload = Bukkit.getScheduler().callSyncMethod(this, (Callable<byte[]>) () -> {
+                    CompletableFuture<Chunk> chunkFuture = Bukkit.getScheduler().callSyncMethod(this, (Callable<CompletableFuture<Chunk>>) () -> {
                         World w = getOrCreateSeedWorld(seed, dim);
-                        if (w == null) return "ERR:world_null".getBytes(StandardCharsets.UTF_8);
-                        Chunk chunk = w.getChunkAt(cx, cz);
+                        if (w == null) return CompletableFuture.completedFuture(null);
+                        return w.getChunkAtAsync(cx, cz, true);
+                    }).get(60, TimeUnit.SECONDS);
 
+                    Chunk chunk = chunkFuture.get(75, TimeUnit.SECONDS);
+                    if (chunk == null) {
+                        throw new RuntimeException("world_null");
+                    }
+
+                    byte[] payload = Bukkit.getScheduler().callSyncMethod(this, (Callable<byte[]>) () -> {
                         List<String> palette = new ArrayList<>();
                         Map<String, Integer> palMap = new HashMap<>();
                         palette.add("air");
@@ -85,7 +96,7 @@ public class ChunkBridge extends JavaPlugin {
                         dos.write(voxels);
                         dos.flush();
                         return baos.toByteArray();
-                    }).get();
+                    }).get(30, TimeUnit.SECONDS);
 
                     exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
                     exchange.sendResponseHeaders(200, payload.length);
@@ -93,16 +104,16 @@ public class ChunkBridge extends JavaPlugin {
                         os.write(payload);
                     }
                 } catch (Exception e) {
-                    byte[] err = ("ERR:" + e.getMessage()).getBytes(StandardCharsets.UTF_8);
+                    byte[] err = ("ERR:" + e.toString()).getBytes(StandardCharsets.UTF_8);
                     exchange.sendResponseHeaders(500, err.length);
                     try (OutputStream os = exchange.getResponseBody()) {
                         os.write(err);
                     }
                 }
             });
-            server.setExecutor(null);
+            server.setExecutor(Executors.newFixedThreadPool(4));
             server.start();
-            getLogger().info("ChunkBridge fast WorldCreator listener started on port 8081");
+            getLogger().info("ChunkBridge async listener started on port 8081");
         } catch (Throwable e) {
             getLogger().severe("ChunkBridge startup failed: " + e.toString());
             e.printStackTrace();
@@ -110,37 +121,39 @@ public class ChunkBridge extends JavaPlugin {
     }
 
     private World getOrCreateSeedWorld(long seed, String dim) {
-        String safeSeed = String.valueOf(seed).replace("-", "m");
-        String wName = "fcg_" + safeSeed + "_" + dim;
-        World existing = Bukkit.getWorld(wName);
-        if (existing != null) {
-            loadedWorlds.remove(wName);
-            loadedWorlds.addLast(wName);
-            return existing;
-        }
-
-        while (loadedWorlds.size() >= 4) {
-            String oldest = loadedWorlds.removeFirst();
-            World oldW = Bukkit.getWorld(oldest);
-            if (oldW != null) {
-                Bukkit.unloadWorld(oldW, false);
+        synchronized (worldLock) {
+            String safeSeed = String.valueOf(seed).replace("-", "m");
+            String wName = "fcg_" + safeSeed + "_" + dim;
+            World existing = Bukkit.getWorld(wName);
+            if (existing != null) {
+                loadedWorlds.remove(wName);
+                loadedWorlds.addLast(wName);
+                return existing;
             }
-            deleteDir(new File(Bukkit.getWorldContainer(), oldest));
-        }
 
-        World.Environment env = World.Environment.NORMAL;
-        if ("nether".equals(dim)) env = World.Environment.NETHER;
-        else if ("end".equals(dim)) env = World.Environment.THE_END;
+            while (loadedWorlds.size() >= 3) {
+                String oldest = loadedWorlds.removeFirst();
+                World oldW = Bukkit.getWorld(oldest);
+                if (oldW != null) {
+                    Bukkit.unloadWorld(oldW, false);
+                }
+                deleteDir(new File(Bukkit.getWorldContainer(), oldest));
+            }
 
-        WorldCreator wc = new WorldCreator(wName);
-        wc.seed(seed);
-        wc.environment(env);
-        World created = wc.createWorld();
-        if (created != null) {
-            created.setAutoSave(false);
-            loadedWorlds.addLast(wName);
+            World.Environment env = World.Environment.NORMAL;
+            if ("nether".equals(dim)) env = World.Environment.NETHER;
+            else if ("end".equals(dim)) env = World.Environment.THE_END;
+
+            WorldCreator wc = new WorldCreator(wName);
+            wc.seed(seed);
+            wc.environment(env);
+            World created = wc.createWorld();
+            if (created != null) {
+                created.setAutoSave(false);
+                loadedWorlds.addLast(wName);
+            }
+            return created;
         }
-        return created;
     }
 
     private void deleteDir(File dir) {
